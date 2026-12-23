@@ -59,8 +59,8 @@ final class UbuntuInstaller {
                 cb.onLog("Rootfs already extracted, continuing package setup.");
             }
 
-            // Prepare DNS and /tmp
-            UbuntuRuntime.writeResolvConf(context, distro.id);
+            // Prepare live Android network/VPN DNS bridge and /tmp
+            NetworkBridge.start(context.getApplicationContext(), distro.id);
             File guestTmp = new File(rootfs, "tmp");
             if (!guestTmp.exists()) guestTmp.mkdirs();
             try { android.system.Os.chmod(guestTmp.getPath(), 01777); } catch (Throwable ignored) {}
@@ -125,10 +125,11 @@ final class UbuntuInstaller {
                 "apt-get install -y --no-install-recommends ca-certificates locales sudo dbus-x11 "
                         + "x11-xserver-utils x11-xkb-utils x11-utils xauth xkb-data xfonts-base "
                         + "tigervnc-standalone-server tigervnc-tools pulseaudio pipewire pipewire-bin wireplumber "
-                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 mesa-utils xclip "
+                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 mesa-utils xclip wl-clipboard "
+                        + "ibus ibus-libpinyin ibus-gtk3 ibus-gtk4 "
                         + "fonts-noto-cjk fonts-noto-color-emoji fonts-ubuntu", cb);
 
-        cb.onPhase("正在安装完整 Ubuntu GNOME 桌面与核心套件...", 70);
+        cb.onPhase("正在安装完整 Ubuntu GNOME 桌面与核心套件...", 68);
         runChecked(c, d.id,
                 "mkdir -p /usr/share/qt5; "
                         + "apt-get install -y --no-install-recommends ubuntu-session gnome-shell gnome-session "
@@ -136,20 +137,28 @@ final class UbuntuInstaller {
                         + "gnome-shell-extension-appindicator gnome-settings-daemon "
                         + "gnome-control-center nautilus gnome-terminal gnome-text-editor "
                         + "gnome-system-monitor gnome-calculator gnome-tweaks eog evince "
-                        + "xdg-desktop-portal xdg-desktop-portal-gtk "
+                        + "xdg-desktop-portal xdg-desktop-portal-gtk gnupg gpg "
                         + "yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon yaru-theme-sound "
                         + "language-pack-zh-hans language-pack-gnome-zh-hans "
-                        + "ubuntu-wallpapers falkon curl wget git nano vim python3 htop || "
-                        + "apt-get install -y --no-install-recommends ubuntu-session gnome-shell gnome-session "
-                        + "gnome-shell-extension-ubuntu-dock gnome-settings-daemon gnome-control-center "
-                        + "nautilus gnome-terminal gnome-text-editor gnome-system-monitor gnome-calculator "
-                        + "yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon "
-                        + "language-pack-zh-hans language-pack-gnome-zh-hans curl wget git vim python3; "
+                        + "ubuntu-wallpapers curl wget git nano vim python3 htop; "
                         + "apt-get install -y --no-install-recommends mutter-dev-bin 2>/dev/null || true; "
                         + "dpkg --configure -a",
                 cb);
 
-        cb.onPhase("正在配置中文语言、用户与 GNOME 桌面预设...", 92);
+        cb.onPhase("正在安装 Chromium (Chrome 内核) 与 VS Code...", 82);
+        String appsCmd = "set -e\n"
+                + "# 1. Non-snap ARM64 Chromium (Chrome engine) via xtradeb PPA\n"
+                + "mkdir -p /etc/apt/keyrings /etc/chromium.d\n"
+                + "echo 'deb [trusted=yes] https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu " + suite + " main' > /etc/apt/sources.list.d/xtradeb-chromium.list\n"
+                + "apt-get update && apt-get install -y --no-install-recommends chromium chromium-l10n || true\n"
+                + "# 2. Official Microsoft VS Code ARM64\n"
+                + "curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-arm64' -o /tmp/vscode-arm64.deb && (\n"
+                + "  apt-get install -y --no-install-recommends /tmp/vscode-arm64.deb || apt-get install -f -y --no-install-recommends\n"
+                + "  rm -f /tmp/vscode-arm64.deb\n"
+                + ") || true\n";
+        UbuntuRuntime.runInRootfs(c, d.id, appsCmd, true, cb::onLog);
+
+        cb.onPhase("正在配置中文语言、用户与 GNOME 桌面预设...", 94);
         runChecked(c, d.id,
                 "sed -i 's/^# *zh_CN.UTF-8/zh_CN.UTF-8/' /etc/locale.gen; "
                         + "sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen; "
@@ -158,6 +167,7 @@ final class UbuntuInstaller {
                         + "mkdir -p /etc/sudoers.d /home/ubuntu/Desktop /home/ubuntu/AndroidShared; "
                         + "echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/99-ubuntu-nopasswd; "
                         + "chmod 440 /etc/sudoers.d/99-ubuntu-nopasswd; "
+                        + "chmod 755 /home/ubuntu/Desktop; "
                         + "chown -R 1000:1000 /home/ubuntu 2>/dev/null || true; "
                         + "apt-get clean", cb);
     }
@@ -176,13 +186,17 @@ final class UbuntuInstaller {
         cb.onPhase("正在更新 Debian 软件源...", 42);
         runChecked(c, d.id, "apt-get update", cb);
 
-        cb.onPhase("正在安装 Debian 13 完整 GNOME 桌面...", 62);
+        cb.onPhase("正在安装 Debian 13 完整 GNOME 桌面、Chromium 与 VS Code...", 62);
         runChecked(c, d.id,
                 "apt-get install -y --no-install-recommends ca-certificates locales sudo dbus-x11 "
                         + "tigervnc-standalone-server tigervnc-tools x11-xserver-utils x11-xkb-utils "
-                        + "xkb-data xfonts-base pulseaudio weston xwayland libgl1-mesa-dri libglx-mesa0 "
+                        + "xkb-data xfonts-base pulseaudio pipewire pipewire-bin wireplumber "
+                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 "
                         + "gnome-core gnome-shell gnome-settings-daemon gnome-control-center nautilus "
-                        + "gnome-terminal gnome-text-editor fonts-noto-cjk xclip falkon curl git vim python3", cb);
+                        + "gnome-terminal gnome-text-editor fonts-noto-cjk xclip wl-clipboard "
+                        + "ibus ibus-libpinyin ibus-gtk3 ibus-gtk4 chromium chromium-l10n curl git vim python3; "
+                        + "curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-arm64' -o /tmp/vscode-arm64.deb && ("
+                        + "apt-get install -y --no-install-recommends /tmp/vscode-arm64.deb || apt-get install -f -y --no-install-recommends; rm -f /tmp/vscode-arm64.deb) || true", cb);
 
         cb.onPhase("正在配置中文语言环境...", 92);
         runChecked(c, d.id,

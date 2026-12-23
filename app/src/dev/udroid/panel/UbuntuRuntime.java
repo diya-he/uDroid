@@ -228,42 +228,135 @@ final class UbuntuRuntime {
     }
 
     static void writeResolvConf(Context c, String distroId) {
-        File etc = new File(rootfsDir(c, distroId), "etc");
-        if (!etc.exists()) etc.mkdirs();
-        File resolv = new File(etc, "resolv.conf");
-        StringBuilder sb = new StringBuilder();
-        try {
-            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
-            if (cm != null) {
-                Network active = cm.getActiveNetwork();
-                LinkProperties lp = active != null ? cm.getLinkProperties(active) : null;
-                if (lp != null) {
-                    for (InetAddress dns : lp.getDnsServers()) {
-                        String host = dns.getHostAddress();
-                        if (host != null && !host.isEmpty()) {
-                            int pct = host.indexOf('%');
-                            if (pct > 0) host = host.substring(0, pct);
-                            sb.append("nameserver ").append(host).append('\n');
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
+        NetworkBridge.syncNow(c, distroId);
+    }
+
+    /** Installs a tiny GNOME Shell extension that hides the orange ScreenCast stop pill (prevents accidental black screen). */
+    private static void installGnomeFixExtension(Context c, String distroId) {
+        File extDir = new File(rootfsDir(c, distroId), "usr/share/gnome-shell/extensions/udroid-fix@udroid");
+        if (!extDir.exists()) extDir.mkdirs();
+        String metadata = "{\n"
+                + "  \"uuid\": \"udroid-fix@udroid\",\n"
+                + "  \"name\": \"uDroid Integration\",\n"
+                + "  \"description\": \"Hides the devkit screen-sharing stop button to prevent accidental display disconnect.\",\n"
+                + "  \"shell-version\": [\"46\", \"47\", \"48\", \"49\", \"50\"]\n"
+                + "}\n";
+        String js = "import GLib from 'gi://GLib';\n"
+                + "import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';\n"
+                + "import * as Main from 'resource:///org/gnome/shell/ui/main.js';\n"
+                + "\n"
+                + "export default class UdroidFixExtension extends Extension {\n"
+                + "    enable() {\n"
+                + "        this._signals = [];\n"
+                + "        const hideActor = (actor) => {\n"
+                + "            if (!actor) return;\n"
+                + "            actor.visible = false;\n"
+                + "            actor.reactive = false;\n"
+                + "            if (actor.container) actor.container.visible = false;\n"
+                + "            const id = actor.connect('notify::visible', () => {\n"
+                + "                if (actor.visible) actor.visible = false;\n"
+                + "                if (actor.container && actor.container.visible) actor.container.visible = false;\n"
+                + "            });\n"
+                + "            this._signals.push([actor, id]);\n"
+                + "        };\n"
+                + "        const sharing = Main.panel.statusArea['screenSharing'];\n"
+                + "        if (sharing) {\n"
+                + "            this._origStopSharing = sharing._stopSharing;\n"
+                + "            this._origSync = sharing._sync;\n"
+                + "            sharing._stopSharing = () => {};\n"
+                + "            sharing._sync = () => {\n"
+                + "                sharing.visible = false;\n"
+                + "                if (sharing.container) sharing.container.visible = false;\n"
+                + "            };\n"
+                + "            hideActor(sharing);\n"
+                + "        }\n"
+                + "        hideActor(Main.panel.statusArea['screenRecording']);\n"
+                + "        const qs = Main.panel.statusArea['quickSettings'];\n"
+                + "        if (qs && qs._remoteAccess) {\n"
+                + "            hideActor(qs._remoteAccess);\n"
+                + "            if (qs._remoteAccess._indicator) hideActor(qs._remoteAccess._indicator);\n"
+                + "        }\n"
+                + "        // Close initial overview cleanly so the user lands right on the desktop\n"
+                + "        this._idleId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {\n"
+                + "            if (Main.overview.visible) Main.overview.hide();\n"
+                + "            this._idleId = 0;\n"
+                + "            return GLib.SOURCE_REMOVE;\n"
+                + "        });\n"
+                + "    }\n"
+                + "    disable() {\n"
+                + "        if (this._idleId) { GLib.source_remove(this._idleId); this._idleId = 0; }\n"
+                + "        if (this._signals) {\n"
+                + "            for (const [obj, id] of this._signals) obj.disconnect(id);\n"
+                + "            this._signals = [];\n"
+                + "        }\n"
+                + "        const sharing = Main.panel.statusArea['screenSharing'];\n"
+                + "        if (sharing && this._origStopSharing) sharing._stopSharing = this._origStopSharing;\n"
+                + "        if (sharing && this._origSync) sharing._sync = this._origSync;\n"
+                + "    }\n"
+                + "}\n";
+        writeFileQuiet(new File(extDir, "metadata.json"), metadata, 0644);
+        writeFileQuiet(new File(extDir, "extension.js"), js, 0644);
+    }
+
+    /** Ensures Chromium & VS Code have rootless sandbox/GPU flags configured for both fresh and existing installs. */
+    private static void configureDesktopApps(Context c, String distroId) {
+        File root = rootfsDir(c, distroId);
+        File chromDir = new File(root, "etc/chromium.d");
+        if (chromDir.isDirectory()) {
+            String flags = "# Managed by uDroid: smooth software rasterization + Wayland IME + rootless chroot-ng flags\n"
+                    + "export CHROMIUM_FLAGS=\"$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage "
+                    + "--disable-gpu --disable-gpu-rasterization --enable-wayland-ime "
+                    + "--password-store=basic --lang=zh-CN --ozone-platform-hint=auto\"\n";
+            writeFileQuiet(new File(chromDir, "99-udroid"), flags, 0644);
         }
-        sb.append("nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n");
-        writeFileQuiet(resolv, sb.toString(), 0644);
+        if (new File(root, "usr/bin/chromium").exists()) {
+            writeFileQuiet(new File(root, "usr/local/bin/google-chrome"),
+                    "#!/bin/sh\nexec /usr/bin/chromium \"$@\"\n", 0755);
+        }
+        if (new File(root, "usr/share/code/bin/code").exists()) {
+            writeFileQuiet(new File(root, "usr/local/bin/code"),
+                    "#!/bin/sh\nexec /usr/share/code/bin/code --no-sandbox --disable-gpu-sandbox "
+                            + "--disable-gpu --disable-dev-shm-usage --enable-wayland-ime --ozone-platform-hint=auto \"$@\"\n", 0755);
+        }
+        String[] codeDesktops = new String[] {
+                "usr/share/applications/com.microsoft.VSCode.desktop",
+                "usr/share/applications/com.microsoft.VSCode.UrlHandler.desktop",
+                "usr/share/applications/code.desktop",
+                "usr/share/applications/code-url-handler.desktop"
+        };
+        for (String rel : codeDesktops) {
+            File df = new File(root, rel);
+            if (!df.isFile()) continue;
+            try {
+                byte[] data = java.nio.file.Files.readAllBytes(df.toPath());
+                String text = new String(data, StandardCharsets.UTF_8);
+                if (text.contains("/usr/share/code/code") && !text.contains("--enable-wayland-ime")) {
+                    String base = text.replace(
+                            "Exec=/usr/share/code/code --no-sandbox --disable-gpu-sandbox --disable-gpu --disable-dev-shm-usage --ozone-platform-hint=auto",
+                            "Exec=/usr/share/code/code");
+                    String patched = base.replace(
+                            "Exec=/usr/share/code/code",
+                            "Exec=/usr/share/code/code --no-sandbox --disable-gpu-sandbox --disable-gpu --disable-dev-shm-usage --enable-wayland-ime --ozone-platform-hint=auto");
+                    writeFileQuiet(df, patched, 0644);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     static void installSessionScript(Context c, String distroId) {
         DistroCatalog.Distro d = DistroCatalog.byId(distroId);
         File bin = new File(rootfsDir(c, distroId), "usr/local/bin");
         if (!bin.exists()) bin.mkdirs();
+        installGnomeFixExtension(c, distroId);
+        configureDesktopApps(c, distroId);
         String shellBang = new File(rootfsDir(c, distroId), "bin/bash").exists() ? "#!/bin/bash" : "#!/bin/sh";
 
         File gnomeScript = new File(bin, "udroid-gnome-session");
         String gnomeBody = shellBang + "\n"
                 + "printf '%s' \"$DBUS_SESSION_BUS_ADDRESS\" > /tmp/.udroid_dbus_addr\n"
-                + "INIT_MARK=\"$HOME/.udroid_gnome_init\"\n"
+                + "[ -f /etc/profile.d/udroid-proxy.sh ] && . /etc/profile.d/udroid-proxy.sh\n"
+                + "INIT_MARK=\"$HOME/.udroid_gnome_init_v4\"\n"
                 + "if [ ! -f \"$INIT_MARK\" ]; then\n"
                 + "  gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface gtk-theme 'Yaru-dark' 2>/dev/null || true\n"
@@ -271,13 +364,25 @@ final class UbuntuRuntime {
                 + "  gsettings set org.gnome.desktop.interface font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface document-font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface monospace-font-name 'Ubuntu Mono 12' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.mutter check-alive-timeout 60000 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true\n"
-                + "  gsettings set org.gnome.shell enabled-extensions \"['ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com']\" 2>/dev/null || true\n"
-                + "  gsettings set org.gnome.shell favorite-apps \"['org.gnome.Nautilus.desktop', 'org.gnome.Terminal.desktop', 'org.kde.falkon.desktop', 'org.gnome.TextEditor.desktop', 'gnome-control-center.desktop', 'org.gnome.SystemMonitor.desktop']\" 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.shell enabled-extensions \"['udroid-fix@udroid', 'ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com']\" 2>/dev/null || true\n"
+                + "  if [ -f /usr/share/ibus/component/libpinyin.xml ]; then\n"
+                + "    gsettings set org.gnome.desktop.input-sources sources \"[('xkb', 'us'), ('ibus', 'libpinyin')]\" 2>/dev/null || true\n"
+                + "    gsettings set org.gnome.desktop.input-sources mru-sources \"[('ibus', 'libpinyin'), ('xkb', 'us')]\" 2>/dev/null || true\n"
+                + "    gsettings set org.gnome.desktop.wm.keybindings switch-input-source \"['<Super>space', '<Control>space']\" 2>/dev/null || true\n"
+                + "    gsettings set org.gnome.desktop.wm.keybindings switch-input-source-backward \"['<Shift><Super>space']\" 2>/dev/null || true\n"
+                + "  fi\n"
+                + "  FAVS=\"\"\n"
+                + "  if [ -f /usr/share/applications/chromium.desktop ]; then FAVS=\"'chromium.desktop', \"; fi\n"
+                + "  if [ -f /usr/share/applications/com.microsoft.VSCode.desktop ]; then FAVS=\"${FAVS}'com.microsoft.VSCode.desktop', \"; elif [ -f /usr/share/applications/code.desktop ]; then FAVS=\"${FAVS}'code.desktop', \"; fi\n"
+                + "  gsettings set org.gnome.shell favorite-apps \"[${FAVS}'org.gnome.Nautilus.desktop', 'org.gnome.Terminal.desktop', 'org.gnome.TextEditor.desktop', 'gnome-control-center.desktop', 'org.gnome.SystemMonitor.desktop']\" 2>/dev/null || true\n"
+                + "  if [ -f /usr/share/applications/chromium.desktop ]; then xdg-settings set default-web-browser chromium.desktop 2>/dev/null || true; fi\n"
                 + "  WALL=$(ls /usr/share/backgrounds/Resolute_Raccoon_Wallpaper_Dimmed_*.png /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*resolute*.png /usr/share/backgrounds/*noble*.png /usr/share/backgrounds/*.png /usr/share/backgrounds/*.jpg 2>/dev/null | head -n 1)\n"
                 + "  if [ -n \"$WALL\" ]; then\n"
                 + "    gsettings set org.gnome.desktop.background picture-uri \"file://$WALL\" 2>/dev/null || true\n"
@@ -290,11 +395,13 @@ final class UbuntuRuntime {
                 + "done\n"
                 + "if [ \"$UDROID_GNOME_BACKEND\" = \"devkit\" ]; then\n"
                 + "  if command -v pipewire >/dev/null 2>&1; then\n"
+                + "    rm -f \"$XDG_RUNTIME_DIR/pipewire-0\" \"$XDG_RUNTIME_DIR/pipewire-0-manager\" 2>/dev/null || true\n"
                 + "    pipewire >/tmp/pipewire.log 2>&1 &\n"
-                + "    sleep 0.4\n"
+                + "    p=0; while [ \"$p\" -lt 40 ]; do [ -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && break; sleep 0.05; p=$((p + 1)); done\n"
+                + "    sleep 0.1\n"
                 + "    if command -v wireplumber >/dev/null 2>&1; then\n"
                 + "      wireplumber >/tmp/wireplumber.log 2>&1 &\n"
-                + "      sleep 0.3\n"
+                + "      sleep 0.25\n"
                 + "    fi\n"
                 + "  fi\n"
                 + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
@@ -323,17 +430,22 @@ final class UbuntuRuntime {
                 + "export XDG_DATA_HOME=\"$HOME/.local/share\"\n"
                 + "export LIBGL_ALWAYS_SOFTWARE=1\n"
                 + "export GALLIUM_DRIVER=llvmpipe\n"
-                + "export LP_NUM_THREADS=6\n"
+                + "export LP_NUM_THREADS=8\n"
+                + "export MESA_NO_ERROR=1\n"
                 + "export GSK_RENDERER=cairo\n"
                 + "export GDK_BACKEND=x11\n"
                 + "export QT_QPA_PLATFORM=xcb\n"
+                + "export GTK_IM_MODULE=ibus\n"
+                + "export QT_IM_MODULE=ibus\n"
+                + "export XMODIFIERS=@im=ibus\n"
                 + "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
                 + "export NO_AT_BRIDGE=1\n"
+                + "[ -f /etc/profile.d/udroid-proxy.sh ] && . /etc/profile.d/udroid-proxy.sh\n"
                 + "mkdir -p /tmp/.X11-unix \"$XDG_RUNTIME_DIR\" /tmp/dbus-sys \"$HOME/.config\" \"$HOME/Desktop\" \"$HOME/AndroidShared\"\n"
                 + "chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true\n"
                 + "chmod 755 \"$HOME/Desktop\" 2>/dev/null || true\n"
                 + "chmod 700 \"$XDG_RUNTIME_DIR\" 2>/dev/null || true\n"
-                + "rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /tmp/dbus-sys/system_bus_socket /tmp/.udroid_dbus_addr 2>/dev/null || true\n"
+                + "rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /tmp/dbus-sys/system_bus_socket /tmp/.udroid_dbus_addr \"$XDG_RUNTIME_DIR/wayland-host\" \"$XDG_RUNTIME_DIR/wayland-0\" \"$XDG_RUNTIME_DIR/pipewire-0\" \"$XDG_RUNTIME_DIR/pipewire-0-manager\" 2>/dev/null || true\n"
                 + "\n"
                 + "W=${UDROID_WIDTH:-1480}\n"
                 + "H=${UDROID_HEIGHT:-924}\n"
@@ -346,7 +458,7 @@ final class UbuntuRuntime {
                 + "echo \"[uDroid] Starting ${VNCBIN} ${W}x${H} @ ${DPI}dpi on 127.0.0.1:${VNC_PORT} (DE=${DE}, user=${USER})\"\n"
                 + "\"$VNCBIN\" :1 -localhost yes -rfbport \"${VNC_PORT}\" -SecurityTypes None \\\n"
                 + "  -geometry \"${W}x${H}\" -depth 24 -dpi \"${DPI}\" -AlwaysShared \\\n"
-                + "  -AcceptSetDesktopSize=1 -ZlibLevel 1 +extension GLX +extension RANDR +extension RENDER \\\n"
+                + "  -AcceptSetDesktopSize=1 -FrameRate=60 -ZlibLevel 1 +extension GLX +extension RANDR +extension RENDER \\\n"
                 + "  -desktop \"" + d.name + " (uDroid)\" &\n"
                 + "VNC_PID=$!\n"
                 + "\n"
@@ -365,7 +477,6 @@ final class UbuntuRuntime {
                 + "xset -dpms s off s noblank 2>/dev/null || true\n"
                 + "xsetroot -solid '#2C001E' 2>/dev/null || true\n"
                 + "\n"
-                + "# Rootless system D-Bus (avoids setuid/cap-drop failure inside Android sandbox)\n"
                 + "if command -v dbus-daemon >/dev/null 2>&1; then\n"
                 + "  cat > /tmp/udroid-sysdbus.conf << 'DBUSEOF'\n"
                 + "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n"
@@ -383,13 +494,15 @@ final class UbuntuRuntime {
                 + "  dbus-daemon --config-file=/tmp/udroid-sysdbus.conf --nofork >/tmp/sysdbus.log 2>&1 &\n"
                 + "  SDBUS_PID=$!\n"
                 + "  export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus-sys/system_bus_socket\n"
-                + "  sleep 0.2\n"
+                + "  s=0; while [ \"$s\" -lt 20 ]; do [ -S /tmp/dbus-sys/system_bus_socket ] && break; sleep 0.05; s=$((s + 1)); done\n"
+                + "  mkdir -p /run/dbus 2>/dev/null || true\n"
+                + "  ln -sf /tmp/dbus-sys/system_bus_socket /run/dbus/system_bus_socket 2>/dev/null || true\n"
                 + "fi\n"
                 + "\n"
                 + "if command -v pulseaudio >/dev/null 2>&1; then\n"
                 + "  pulseaudio --kill 2>/dev/null || true\n"
                 + "  pulseaudio --start --exit-idle-time=-1 --disallow-exit --log-target=stderr 2>/dev/null || true\n"
-                + "  sleep 0.3\n"
+                + "  sleep 0.2\n"
                 + "  pactl load-module module-null-sink sink_name=udroid_sink sink_properties=device.description=uDroid_Speaker 2>/dev/null || true\n"
                 + "  pactl set-default-sink udroid_sink 2>/dev/null || true\n"
                 + "  pactl load-module module-simple-protocol-tcp rate=48000 format=s16le channels=2 source=udroid_sink.monitor record=true port=\"${AUDIO_PORT}\" listen=127.0.0.1 2>/dev/null || true\n"
@@ -417,18 +530,20 @@ final class UbuntuRuntime {
                 + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
                 + "    DE_PID=$!\n"
                 + "  else\n"
-                + "    echo '[uDroid] GNOME 50 Wayland: launching Weston kiosk + PipeWire + mutter-devkit'\n"
+                + "    echo '[uDroid] GNOME 50 Wayland: Weston pixman kiosk + PipeWire + mutter-devkit'\n"
                 + "    export XDG_SESSION_TYPE=wayland\n"
                 + "    export GDK_BACKEND=wayland,x11\n"
+                + "    export QT_QPA_PLATFORM='wayland;xcb'\n"
                 + "    export UDROID_GNOME_BACKEND=devkit\n"
-                + "    weston --backend=x11-backend.so --shell=kiosk-shell.so --width=\"${W}\" --height=\"${H}\" --socket=wayland-host >/tmp/weston.log 2>&1 &\n"
+                + "    DISPLAY=:1 weston --backend=x11-backend.so --renderer=pixman --shell=kiosk-shell.so --width=\"${W}\" --height=\"${H}\" --socket=wayland-host >/tmp/weston.log 2>&1 &\n"
                 + "    WESTON_PID=$!\n"
                 + "    k=0\n"
-                + "    while [ \"$k\" -lt 30 ]; do\n"
+                + "    while [ \"$k\" -lt 40 ]; do\n"
                 + "      [ -S \"$XDG_RUNTIME_DIR/wayland-host\" ] && break\n"
-                + "      sleep 0.15\n"
+                + "      sleep 0.05\n"
                 + "      k=$((k + 1))\n"
                 + "    done\n"
+                + "    unset DISPLAY\n"
                 + "    export WAYLAND_DISPLAY=wayland-host\n"
                 + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
                 + "    DE_PID=$!\n"
@@ -455,11 +570,11 @@ final class UbuntuRuntime {
             }
             if (!isInstalled(c, distroId)) return false;
 
-            writeResolvConf(c, distroId);
+            NetworkBridge.start(c.getApplicationContext(), distroId);
             installSessionScript(c, distroId);
 
             boolean rewrite = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getBoolean(PREF_REWRITE, false);
+                    .getBoolean(PREF_REWRITE, true);
             String desktop = preferredDesktop(c, distroId);
             File tmp = tmpDir(c, distroId);
             File root = rootfsDir(c, distroId);
@@ -573,33 +688,89 @@ final class UbuntuRuntime {
         }
     }
 
+    static int runAsSessionUser(Context c, String distroId, String command, boolean rewrite) throws IOException {
+        File tmp = tmpDir(c, distroId);
+        File root = rootfsDir(c, distroId);
+        String shell = new File(root, "bin/bash").exists() ? "/bin/bash" : "/bin/sh";
+        boolean hasNormalUser = new File(root, "home/ubuntu").exists();
+        String guestUser = hasNormalUser ? "ubuntu" : "root";
+        String guestHome = hasNormalUser ? "/home/ubuntu" : "/root";
+        List<String> cmd = new ArrayList<>();
+        cmd.add(binaryPath(c));
+        if (hasNormalUser) {
+            cmd.add("--fake-id=1000:1000");
+            cmd.add("--setuid-root");
+            cmd.add("--setgid-root");
+        } else {
+            cmd.add("-u");
+        }
+        cmd.add("-l");
+        if (rewrite) cmd.add("-R");
+        cmd.add("--shared-proc");
+        cmd.add("-w");
+        cmd.add(guestHome);
+        cmd.add("-E"); cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        cmd.add("-E"); cmd.add("HOME=" + guestHome);
+        cmd.add("-E"); cmd.add("USER=" + guestUser);
+        cmd.add("-E"); cmd.add("XDG_RUNTIME_DIR=/tmp/runtime-" + guestUser);
+        cmd.add("-E"); cmd.add("DISPLAY=:1");
+        cmd.add("-E"); cmd.add("LANG=zh_CN.UTF-8");
+        cmd.add("-E"); cmd.add("DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus-sys/system_bus_socket");
+        cmd.add(root.getPath());
+        cmd.add(shell);
+        cmd.add("-c");
+        cmd.add(command);
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.environment().put("TMPDIR", tmp.getPath());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            while (br.readLine() != null) { /* drain */ }
+        }
+        try {
+            return p.waitFor();
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return -1;
+        }
+    }
+
+    static void syncClipboardBlocking(Context c, String distroId, String text) {
+        if (text == null || text.isEmpty() || distroId == null) return;
+        try {
+            File clip = new File(rootfsDir(c, distroId), "tmp/.udroid_clip");
+            writeFileQuiet(clip, text, 0644);
+            runAsSessionUser(c, distroId,
+                    "if [ -S \"$XDG_RUNTIME_DIR/wayland-0\" ] && command -v wl-copy >/dev/null 2>&1; then "
+                            + "WAYLAND_DISPLAY=wayland-0 wl-copy < /tmp/.udroid_clip >/dev/null 2>&1 & "
+                            + "fi; "
+                            + "if command -v xclip >/dev/null 2>&1; then "
+                            + "DISPLAY=:1 xclip -selection clipboard -i /tmp/.udroid_clip >/dev/null 2>&1 & "
+                            + "DISPLAY=:1 xclip -selection primary -i /tmp/.udroid_clip >/dev/null 2>&1 & "
+                            + "fi; sleep 0.05",
+                    true);
+        } catch (IOException ignored) {
+        }
+    }
+
     static void syncClipboardToX11Async(Context c, String distroId, String text) {
         if (text == null || text.isEmpty() || distroId == null) return;
-        new Thread(() -> {
-            try {
-                File clip = new File(rootfsDir(c, distroId), "tmp/.udroid_clip");
-                writeFileQuiet(clip, text, 0600);
-                runInRootfs(c, distroId,
-                        "if command -v xclip >/dev/null 2>&1; then "
-                                + "DISPLAY=:1 xclip -selection clipboard -i /tmp/.udroid_clip >/dev/null 2>&1 & "
-                                + "DISPLAY=:1 xclip -selection primary -i /tmp/.udroid_clip >/dev/null 2>&1 & "
-                                + "fi",
-                        true, null);
-            } catch (IOException ignored) {
-            }
-        }, "udroid-clip").start();
+        new Thread(() -> syncClipboardBlocking(c, distroId, text), "udroid-clip").start();
     }
 
     static void openTerminalAsync(Context c, String distroId) {
         if (distroId == null) return;
         new Thread(() -> {
             try {
-                runInRootfs(c, distroId,
+                runAsSessionUser(c, distroId,
                         "if [ -f /tmp/.udroid_dbus_addr ]; then export DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/.udroid_dbus_addr); fi; "
+                                + "if [ -S \"$XDG_RUNTIME_DIR/wayland-0\" ]; then export WAYLAND_DISPLAY=wayland-0 GDK_BACKEND=wayland,x11; fi; "
                                 + "for t in gnome-terminal kgx xfce4-terminal xterm; do "
                                 + "if command -v $t >/dev/null 2>&1; then "
-                                + "DISPLAY=:1 LANG=zh_CN.UTF-8 nohup $t >/dev/null 2>&1 & break; fi; done",
-                        true, null);
+                                + "nohup $t >/dev/null 2>&1 & break; fi; done",
+                        true);
             } catch (IOException e) {
                 appendLog("[uDroid] Failed to launch terminal: " + e.getMessage());
             }
@@ -635,7 +806,8 @@ final class UbuntuRuntime {
                 if (s.contains("libchrootng.so") || s.contains("Xtigervnc") || s.contains("Xvnc")
                         || s.contains("gnome-shell") || s.contains("mutter-devkit") || s.contains("weston")
                         || s.contains("pipewire") || s.contains("wireplumber") || s.contains("gsd-")
-                        || s.contains("xfce4") || s.contains("pulseaudio") || s.contains("dbus-daemon")) {
+                        || s.contains("ibus") || s.contains("xfce4") || s.contains("pulseaudio")
+                        || s.contains("dbus-daemon")) {
                     android.os.Process.killProcess(pid);
                 }
             } catch (Throwable ignored) {

@@ -15,6 +15,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.zip.DataFormatException;
@@ -148,25 +150,57 @@ final class RfbClient {
         enqueueWrite(() -> sendSetDesktopSize(w, h));
     }
 
+    private final Object ptrCoalesceLock = new Object();
+    private boolean moveQueued;
+    private int latestMoveX, latestMoveY;
+    private int lastPointerMask = -1;
+
     void sendPointer(int x, int y, int buttonMask) {
         if (!connected) return;
         final int cx = Math.max(0, Math.min(Math.max(0, fbWidth - 1), x));
         final int cy = Math.max(0, Math.min(Math.max(0, fbHeight - 1), y));
         final int mask = buttonMask & 0xFF;
-        enqueueWrite(() -> {
-            synchronized (outLock) {
-                if (!connected || out == null) return;
-                try {
-                    out.writeByte(5);
-                    out.writeByte(mask);
-                    out.writeShort(cx);
-                    out.writeShort(cy);
-                    out.flush();
-                } catch (IOException e) {
-                    closeSocketQuietly();
-                }
+        final boolean isWheel = (mask & 0xF8) != 0;
+
+        synchronized (ptrCoalesceLock) {
+            if (!isWheel && mask == lastPointerMask) {
+                // Pure pointer motion with unchanged button state: coalesce rapid moves
+                latestMoveX = cx;
+                latestMoveY = cy;
+                if (moveQueued) return;
+                moveQueued = true;
+                final int capturedMask = mask;
+                enqueueWrite(() -> {
+                    int mx, my;
+                    synchronized (ptrCoalesceLock) {
+                        moveQueued = false;
+                        mx = latestMoveX;
+                        my = latestMoveY;
+                    }
+                    writePointerPacket(mx, my, capturedMask);
+                });
+                return;
             }
-        });
+            // Button press/release or scroll wheel: NEVER coalesce or overwrite — preserve exact order & mask
+            lastPointerMask = mask;
+            moveQueued = false;
+        }
+        enqueueWrite(() -> writePointerPacket(cx, cy, mask));
+    }
+
+    private void writePointerPacket(int cx, int cy, int mask) {
+        synchronized (outLock) {
+            if (!connected || out == null) return;
+            try {
+                out.writeByte(5);
+                out.writeByte(mask);
+                out.writeShort(cx);
+                out.writeShort(cy);
+                out.flush();
+            } catch (IOException e) {
+                closeSocketQuietly();
+            }
+        }
     }
 
     void sendKey(int keySym, boolean down) {
@@ -543,6 +577,19 @@ final class RfbClient {
         int fw = fbWidth;
         int fh = fbHeight;
         int[] dst = pixels;
+        if (rx == 0 && rw == fw && ry >= 0 && ry + rh <= fh) {
+            // Fast full-width bulk little-endian IntBuffer copy (common on fullscreen updates)
+            int count = rw * rh;
+            int dstOff = ry * fw;
+            ByteBuffer.wrap(src, offset, count * 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .asIntBuffer()
+                    .get(dst, dstOff, count);
+            for (int i = dstOff, end = dstOff + count; i < end; i++) {
+                dst[i] |= 0xFF000000;
+            }
+            return;
+        }
         int idx = offset;
         for (int row = 0; row < rh; row++) {
             int dy = ry + row;
@@ -551,16 +598,17 @@ final class RfbClient {
                 continue;
             }
             int rowBase = dy * fw + rx;
-            for (int col = 0; col < rw; col++) {
-                int dx = rx + col;
-                int b = src[idx] & 0xFF;
-                int g = src[idx + 1] & 0xFF;
-                int r = src[idx + 2] & 0xFF;
-                idx += 4;
-                if (dx >= 0 && dx < fw) {
-                    dst[rowBase + col] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                }
+            int colStart = rx < 0 ? -rx : 0;
+            int colEnd = (rx + rw > fw) ? (fw - rx) : rw;
+            int p = idx + colStart * 4;
+            for (int col = colStart; col < colEnd; col++) {
+                dst[rowBase + col] = 0xFF000000
+                        | ((src[p + 2] & 0xFF) << 16)
+                        | ((src[p + 1] & 0xFF) << 8)
+                        | (src[p] & 0xFF);
+                p += 4;
             }
+            idx += rw * 4;
         }
     }
 

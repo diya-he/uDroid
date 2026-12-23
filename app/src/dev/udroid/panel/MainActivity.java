@@ -234,6 +234,11 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        // Prevent physical mouse right-click from triggering Android Back navigation
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) {
+            return true;
+        }
         if (controls != null && controls.handlePhysicalKey(event)) return true;
         return super.dispatchKeyEvent(event);
     }
@@ -278,7 +283,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onFrameUpdated(int[] pixels, int fbWidth, int fbHeight, Rect dirty) {
-                desktopView.updateFrame(pixels, fbWidth, fbHeight);
+                desktopView.updateFrame(pixels, fbWidth, fbHeight, dirty);
                 if (!firstFrameShown) {
                     firstFrameShown = true;
                     main.post(() -> bootOverlay.animate()
@@ -342,15 +347,38 @@ public final class MainActivity extends Activity {
     private void sendCommittedText(String text) {
         RfbClient c = rfb;
         if (c == null || text == null || text.isEmpty()) return;
-        for (int i = 0; i < text.length(); ) {
-            int cp = text.codePointAt(i);
-            i += Character.charCount(cp);
-            int sym = X11KeyMap.unicodeToKeySym(cp);
-            if (sym != 0) {
-                c.sendKey(sym, true);
-                c.sendKey(sym, false);
+        boolean hasNonAscii = false;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 0x7F) {
+                hasNonAscii = true;
+                break;
             }
         }
+        if (!hasNonAscii) {
+            for (int i = 0; i < text.length(); ) {
+                int cp = text.codePointAt(i);
+                i += Character.charCount(cp);
+                int sym = X11KeyMap.unicodeToKeySym(cp);
+                if (sym != 0) {
+                    c.sendKey(sym, true);
+                    c.sendKey(sym, false);
+                }
+            }
+            return;
+        }
+        // Non-ASCII (Chinese/CJK/Emoji) from Android soft IME: bridge via Wayland/X11 clipboard + Ctrl+V
+        final String payload = text;
+        new Thread(() -> {
+            UbuntuRuntime.syncClipboardBlocking(MainActivity.this, distro.id, payload);
+            try { Thread.sleep(45); } catch (InterruptedException ignored) {}
+            RfbClient client = rfb;
+            if (client != null) {
+                client.sendKey(X11KeyMap.XK_CONTROL_L, true);
+                client.sendKey('v', true);
+                client.sendKey('v', false);
+                client.sendKey(X11KeyMap.XK_CONTROL_L, false);
+            }
+        }, "udroid-ime-paste").start();
     }
 
     private void pasteAndroidClipboardToGuest() {
@@ -401,12 +429,13 @@ public final class MainActivity extends Activity {
     }
 
     private void showMenuDialog() {
-        boolean rewrite = prefs.getBoolean(UbuntuRuntime.PREF_REWRITE, false);
+        boolean rewrite = prefs.getBoolean(UbuntuRuntime.PREF_REWRITE, true);
         String de = UbuntuRuntime.preferredDesktop(this, distro.id);
         boolean canSwitchDe = UbuntuRuntime.hasGnome(this, distro.id) && UbuntuRuntime.hasXfce(this, distro.id);
 
         java.util.List<String> items = new java.util.ArrayList<>();
         items.add("返回发行版管理主页（保持后台运行）");
+        items.add("网络与 Android VPN 状态");
         items.add("查看运行日志与诊断");
         items.add("重启当前桌面");
         if (canSwitchDe) {
@@ -422,6 +451,18 @@ public final class MainActivity extends Activity {
                     if (picked.startsWith("返回")) {
                         startActivity(new Intent(this, HomeActivity.class));
                         finish();
+                    } else if (picked.startsWith("网络")) {
+                        NetworkBridge.syncNow(this, distro.id);
+                        new AlertDialog.Builder(this)
+                                .setTitle("Android 网络与 VPN 桥接")
+                                .setMessage(NetworkBridge.statusSummary()
+                                        + "\n\n说明：Linux 所有流量自动走当前 Android 网络；开启 v2rayNG / Clash 等 Android VPN 时（请确保未在分应用代理中排除 uDroid），会自动同步 VPN DNS 与 IPv4 优先策略。")
+                                .setPositiveButton("重新同步 DNS", (dd, w) -> {
+                                    NetworkBridge.syncNow(this, distro.id);
+                                    Toast.makeText(this, "已刷新网络与 VPN DNS", Toast.LENGTH_SHORT).show();
+                                })
+                                .setNegativeButton("关闭", null)
+                                .show();
                     } else if (picked.startsWith("查看")) {
                         showLogsDialog();
                     } else if (picked.startsWith("重启")) {

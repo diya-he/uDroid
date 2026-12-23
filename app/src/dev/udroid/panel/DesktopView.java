@@ -15,6 +15,7 @@ import android.os.Looper;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.PointerIcon;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.ViewConfiguration;
@@ -47,8 +48,12 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
     private final Path defaultCursorPath = new Path();
 
     private volatile boolean surfaceReady;
-    private volatile boolean dirty = true;
+    private volatile boolean frameDirty;
+    private volatile boolean renderRunning;
+    private Thread renderThread;
+    private final Object renderSignal = new Object();
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final PointerIcon hiddenPointer;
     private InputTarget target;
 
     // Input state
@@ -81,6 +86,8 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         getHolder().addCallback(this);
         setFocusable(true);
         setFocusableInTouchMode(true);
+        hiddenPointer = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL);
+        setPointerIcon(hiddenPointer);
 
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         longPressTimeout = ViewConfiguration.getLongPressTimeout();
@@ -115,8 +122,9 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         return trackpadMode;
     }
 
-    void updateFrame(int[] pixels, int w, int h) {
+    void updateFrame(int[] pixels, int w, int h, Rect dirtyRect) {
         synchronized (fbLock) {
+            boolean recreated = false;
             if (frameBitmap == null || fbW != w || fbH != h) {
                 if (frameBitmap != null) frameBitmap.recycle();
                 frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
@@ -125,10 +133,23 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                 cursorX = Math.min(cursorX, Math.max(0, w - 1));
                 cursorY = Math.min(cursorY, Math.max(0, h - 1));
                 recomputeLayoutLocked(getWidth(), getHeight());
+                recreated = true;
             }
-            frameBitmap.setPixels(pixels, 0, w, 0, 0, w, h);
+            if (recreated || dirtyRect == null) {
+                frameBitmap.setPixels(pixels, 0, w, 0, 0, w, h);
+            } else {
+                int l = Math.max(0, Math.min(w, dirtyRect.left));
+                int t = Math.max(0, Math.min(h, dirtyRect.top));
+                int r = Math.max(l, Math.min(w, dirtyRect.right));
+                int b = Math.max(t, Math.min(h, dirtyRect.bottom));
+                int dw = r - l;
+                int dh = b - t;
+                if (dw > 0 && dh > 0) {
+                    frameBitmap.setPixels(pixels, t * w + l, w, l, t, dw, dh);
+                }
+            }
         }
-        renderNow();
+        requestRender();
     }
 
     void onDesktopResized(int w, int h) {
@@ -143,7 +164,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                 recomputeLayoutLocked(getWidth(), getHeight());
             }
         }
-        renderNow();
+        requestRender();
     }
 
     void updateCursor(Bitmap bmp, int hotX, int hotY) {
@@ -155,13 +176,49 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
             cursorHotX = hotX;
             cursorHotY = hotY;
         }
-        renderNow();
+        requestRender();
     }
 
     void moveCursorFromServer(int x, int y) {
         cursorX = Math.max(0, Math.min(fbW - 1, x));
         cursorY = Math.max(0, Math.min(fbH - 1, y));
-        renderNow();
+        requestRender();
+    }
+
+    void requestRender() {
+        synchronized (renderSignal) {
+            frameDirty = true;
+            renderSignal.notifyAll();
+        }
+    }
+
+    private void startRenderLoop() {
+        if (renderRunning) return;
+        renderRunning = true;
+        renderThread = new Thread(() -> {
+            while (renderRunning) {
+                synchronized (renderSignal) {
+                    while (renderRunning && (!frameDirty || !surfaceReady)) {
+                        try { renderSignal.wait(250); } catch (InterruptedException e) { break; }
+                    }
+                    if (!renderRunning) break;
+                    frameDirty = false;
+                }
+                renderNow();
+            }
+        }, "udroid-render");
+        renderThread.start();
+    }
+
+    private void stopRenderLoop() {
+        renderRunning = false;
+        synchronized (renderSignal) {
+            renderSignal.notifyAll();
+        }
+        if (renderThread != null) {
+            renderThread.interrupt();
+            renderThread = null;
+        }
     }
 
     void renderNow() {
@@ -170,7 +227,12 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
             SurfaceHolder holder = getHolder();
             Canvas canvas = null;
             try {
-                canvas = holder.lockCanvas();
+                try {
+                    canvas = holder.lockHardwareCanvas();
+                } catch (Throwable ignored) {
+                    canvas = null;
+                }
+                if (canvas == null) canvas = holder.lockCanvas();
                 if (canvas == null) return;
                 canvas.drawColor(Color.BLACK);
                 synchronized (fbLock) {
@@ -217,7 +279,8 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         synchronized (fbLock) {
             recomputeLayoutLocked(getWidth(), getHeight());
         }
-        renderNow();
+        startRenderLoop();
+        requestRender();
     }
 
     @Override
@@ -225,7 +288,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         synchronized (fbLock) {
             recomputeLayoutLocked(width, height);
         }
-        renderNow();
+        requestRender();
         if (target != null) {
             target.onSurfaceSizeChanged(width, height);
         }
@@ -236,6 +299,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         synchronized (surfaceLock) {
             surfaceReady = false;
         }
+        stopRenderLoop();
     }
 
     private boolean mapToFb(float vx, float vy, float[] out) {
@@ -256,7 +320,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         if (target != null) {
             target.onPointer(Math.round(cursorX), Math.round(cursorY), mask);
         }
-        renderNow();
+        if (cursorBitmap != null) requestRender();
     }
 
     private void sendClickAtCursor(int buttonBit) {
@@ -286,6 +350,12 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
     }
 
     @Override
+    public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
+        // Hide Android's system pointer over the Linux desktop so only Ubuntu's native cursor is shown (no double cursor)
+        return hiddenPointer;
+    }
+
+    @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
         float[] pt = new float[2];
         int action = event.getActionMasked();
@@ -295,6 +365,14 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                 cursorY = pt[1];
                 emitPointer(mapAndroidButtons(event.getButtonState()));
             }
+            return true;
+        }
+        if (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE) {
+            if (mapToFb(event.getX(), event.getY(), pt)) {
+                cursorX = pt[0];
+                cursorY = pt[1];
+            }
+            emitPointer(mapAndroidButtons(event.getButtonState()));
             return true;
         }
         if (action == MotionEvent.ACTION_SCROLL) {
