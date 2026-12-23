@@ -260,11 +260,11 @@ final class UbuntuRuntime {
         if (!bin.exists()) bin.mkdirs();
         String shellBang = new File(rootfsDir(c, distroId), "bin/bash").exists() ? "#!/bin/bash" : "#!/bin/sh";
 
-        // Clean standalone GNOME inner session script (run inside dbus-run-session — zero nested quoting!)
         File gnomeScript = new File(bin, "udroid-gnome-session");
         String gnomeBody = shellBang + "\n"
                 + "printf '%s' \"$DBUS_SESSION_BUS_ADDRESS\" > /tmp/.udroid_dbus_addr\n"
-                + "if [ ! -f /root/.udroid_gnome_init ]; then\n"
+                + "INIT_MARK=\"$HOME/.udroid_gnome_init\"\n"
+                + "if [ ! -f \"$INIT_MARK\" ]; then\n"
                 + "  gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface gtk-theme 'Yaru-dark' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface icon-theme 'Yaru' 2>/dev/null || true\n"
@@ -278,23 +278,29 @@ final class UbuntuRuntime {
                 + "  gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.shell enabled-extensions \"['ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com']\" 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.shell favorite-apps \"['org.gnome.Nautilus.desktop', 'org.gnome.Terminal.desktop', 'org.kde.falkon.desktop', 'org.gnome.TextEditor.desktop', 'gnome-control-center.desktop', 'org.gnome.SystemMonitor.desktop']\" 2>/dev/null || true\n"
-                + "  WALL=$(ls /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*resolute*.png /usr/share/backgrounds/*noble*.png /usr/share/backgrounds/*.png /usr/share/backgrounds/*.jpg 2>/dev/null | head -n 1)\n"
+                + "  WALL=$(ls /usr/share/backgrounds/Resolute_Raccoon_Wallpaper_Dimmed_*.png /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*resolute*.png /usr/share/backgrounds/*noble*.png /usr/share/backgrounds/*.png /usr/share/backgrounds/*.jpg 2>/dev/null | head -n 1)\n"
                 + "  if [ -n \"$WALL\" ]; then\n"
                 + "    gsettings set org.gnome.desktop.background picture-uri \"file://$WALL\" 2>/dev/null || true\n"
                 + "    gsettings set org.gnome.desktop.background picture-uri-dark \"file://$WALL\" 2>/dev/null || true\n"
                 + "  fi\n"
-                + "  touch /root/.udroid_gnome_init\n"
+                + "  touch \"$INIT_MARK\"\n"
                 + "fi\n"
                 + "for gsd in /usr/libexec/gsd-xsettings /usr/libexec/gsd-keyboard /usr/libexec/gsd-media-keys /usr/libexec/gsd-sound /usr/libexec/gsd-datetime /usr/libexec/gsd-housekeeping; do\n"
                 + "  [ -x \"$gsd\" ] && \"$gsd\" >/dev/null 2>&1 &\n"
                 + "done\n"
-                + "[ -x /usr/libexec/xdg-desktop-portal ] && /usr/libexec/xdg-desktop-portal >/dev/null 2>&1 &\n"
-                + "[ -x /usr/libexec/xdg-desktop-portal-gtk ] && /usr/libexec/xdg-desktop-portal-gtk >/dev/null 2>&1 &\n"
-                + "if [ \"$UDROID_GNOME_BACKEND\" = \"wayland\" ]; then\n"
+                + "if [ \"$UDROID_GNOME_BACKEND\" = \"devkit\" ]; then\n"
+                + "  if command -v pipewire >/dev/null 2>&1; then\n"
+                + "    pipewire >/tmp/pipewire.log 2>&1 &\n"
+                + "    sleep 0.4\n"
+                + "    if command -v wireplumber >/dev/null 2>&1; then\n"
+                + "      wireplumber >/tmp/wireplumber.log 2>&1 &\n"
+                + "      sleep 0.3\n"
+                + "    fi\n"
+                + "  fi\n"
                 + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
-                + "    exec gnome-shell --nested --wayland \"$UDROID_SHELL_MODE\"\n"
+                + "    exec gnome-shell --devkit \"$UDROID_SHELL_MODE\"\n"
                 + "  else\n"
-                + "    exec gnome-shell --nested --wayland\n"
+                + "    exec gnome-shell --devkit\n"
                 + "  fi\n"
                 + "else\n"
                 + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
@@ -307,17 +313,14 @@ final class UbuntuRuntime {
 
         File script = new File(bin, "udroid-session");
         String body = shellBang + "\n"
-                + "export HOME=/root\n"
-                + "export USER=root\n"
-                + "export LOGNAME=root\n"
                 + "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
                 + "export LANG=zh_CN.UTF-8\n"
                 + "export LC_ALL=zh_CN.UTF-8\n"
                 + "export DISPLAY=:1\n"
-                + "export XDG_RUNTIME_DIR=/tmp/runtime-root\n"
-                + "export XDG_CONFIG_HOME=/root/.config\n"
-                + "export XDG_CACHE_HOME=/root/.cache\n"
-                + "export XDG_DATA_HOME=/root/.local/share\n"
+                + "export XDG_RUNTIME_DIR=\"/tmp/runtime-${USER:-root}\"\n"
+                + "export XDG_CONFIG_HOME=\"$HOME/.config\"\n"
+                + "export XDG_CACHE_HOME=\"$HOME/.cache\"\n"
+                + "export XDG_DATA_HOME=\"$HOME/.local/share\"\n"
                 + "export LIBGL_ALWAYS_SOFTWARE=1\n"
                 + "export GALLIUM_DRIVER=llvmpipe\n"
                 + "export LP_NUM_THREADS=6\n"
@@ -326,10 +329,11 @@ final class UbuntuRuntime {
                 + "export QT_QPA_PLATFORM=xcb\n"
                 + "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
                 + "export NO_AT_BRIDGE=1\n"
-                + "mkdir -p /tmp/.X11-unix /tmp/runtime-root /run/dbus /var/run/dbus /root/.config /root/Desktop /root/AndroidShared\n"
+                + "mkdir -p /tmp/.X11-unix \"$XDG_RUNTIME_DIR\" /tmp/dbus-sys \"$HOME/.config\" \"$HOME/Desktop\" \"$HOME/AndroidShared\"\n"
                 + "chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true\n"
-                + "chmod 700 /tmp/runtime-root 2>/dev/null || true\n"
-                + "rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /run/dbus/pid /tmp/.udroid_dbus_addr 2>/dev/null || true\n"
+                + "chmod 755 \"$HOME/Desktop\" 2>/dev/null || true\n"
+                + "chmod 700 \"$XDG_RUNTIME_DIR\" 2>/dev/null || true\n"
+                + "rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /tmp/dbus-sys/system_bus_socket /tmp/.udroid_dbus_addr 2>/dev/null || true\n"
                 + "\n"
                 + "W=${UDROID_WIDTH:-1480}\n"
                 + "H=${UDROID_HEIGHT:-924}\n"
@@ -339,7 +343,7 @@ final class UbuntuRuntime {
                 + "DE=${UDROID_DESKTOP:-" + d.defaultDesktop + "}\n"
                 + "VNCBIN=$(command -v Xtigervnc || command -v Xvnc)\n"
                 + "\n"
-                + "echo \"[uDroid] Starting ${VNCBIN} ${W}x${H} @ ${DPI}dpi on 127.0.0.1:${VNC_PORT} (DE=${DE})\"\n"
+                + "echo \"[uDroid] Starting ${VNCBIN} ${W}x${H} @ ${DPI}dpi on 127.0.0.1:${VNC_PORT} (DE=${DE}, user=${USER})\"\n"
                 + "\"$VNCBIN\" :1 -localhost yes -rfbport \"${VNC_PORT}\" -SecurityTypes None \\\n"
                 + "  -geometry \"${W}x${H}\" -depth 24 -dpi \"${DPI}\" -AlwaysShared \\\n"
                 + "  -AcceptSetDesktopSize=1 -ZlibLevel 1 +extension GLX +extension RANDR +extension RENDER \\\n"
@@ -361,9 +365,24 @@ final class UbuntuRuntime {
                 + "xset -dpms s off s noblank 2>/dev/null || true\n"
                 + "xsetroot -solid '#2C001E' 2>/dev/null || true\n"
                 + "\n"
-                + "if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then\n"
-                + "  dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true\n"
-                + "  dbus-daemon --system --nofork --nopidfile >/tmp/sysdbus.log 2>&1 &\n"
+                + "# Rootless system D-Bus (avoids setuid/cap-drop failure inside Android sandbox)\n"
+                + "if command -v dbus-daemon >/dev/null 2>&1; then\n"
+                + "  cat > /tmp/udroid-sysdbus.conf << 'DBUSEOF'\n"
+                + "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n"
+                + " \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n"
+                + "<busconfig>\n"
+                + "  <type>system</type>\n"
+                + "  <listen>unix:path=/tmp/dbus-sys/system_bus_socket</listen>\n"
+                + "  <policy context=\"default\">\n"
+                + "    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n"
+                + "    <allow eavesdrop=\"true\"/>\n"
+                + "    <allow own=\"*\"/>\n"
+                + "  </policy>\n"
+                + "</busconfig>\n"
+                + "DBUSEOF\n"
+                + "  dbus-daemon --config-file=/tmp/udroid-sysdbus.conf --nofork >/tmp/sysdbus.log 2>&1 &\n"
+                + "  SDBUS_PID=$!\n"
+                + "  export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/dbus-sys/system_bus_socket\n"
                 + "  sleep 0.2\n"
                 + "fi\n"
                 + "\n"
@@ -398,16 +417,17 @@ final class UbuntuRuntime {
                 + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
                 + "    DE_PID=$!\n"
                 + "  else\n"
-                + "    echo '[uDroid] GNOME Wayland-only detected: hosting via nested Weston kiosk + XWayland'\n"
+                + "    echo '[uDroid] GNOME 50 Wayland: launching Weston kiosk + PipeWire + mutter-devkit'\n"
                 + "    export XDG_SESSION_TYPE=wayland\n"
                 + "    export GDK_BACKEND=wayland,x11\n"
-                + "    export UDROID_GNOME_BACKEND=wayland\n"
-                + "    export MUTTER_DEBUG_DUMMY_MODE_SPECS=\"${W}x${H}\"\n"
+                + "    export UDROID_GNOME_BACKEND=devkit\n"
                 + "    weston --backend=x11-backend.so --shell=kiosk-shell.so --width=\"${W}\" --height=\"${H}\" --socket=wayland-host >/tmp/weston.log 2>&1 &\n"
                 + "    WESTON_PID=$!\n"
-                + "    for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n"
+                + "    k=0\n"
+                + "    while [ \"$k\" -lt 30 ]; do\n"
                 + "      [ -S \"$XDG_RUNTIME_DIR/wayland-host\" ] && break\n"
                 + "      sleep 0.15\n"
+                + "      k=$((k + 1))\n"
                 + "    done\n"
                 + "    export WAYLAND_DISPLAY=wayland-host\n"
                 + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
@@ -423,7 +443,7 @@ final class UbuntuRuntime {
                 + "fi\n"
                 + "\n"
                 + "wait \"$VNC_PID\"\n"
-                + "kill \"$DE_PID\" \"$WESTON_PID\" 2>/dev/null || true\n";
+                + "kill \"$DE_PID\" \"$WESTON_PID\" \"$SDBUS_PID\" 2>/dev/null || true\n";
         writeFileQuiet(script, body, 0755);
     }
 
@@ -439,28 +459,39 @@ final class UbuntuRuntime {
             installSessionScript(c, distroId);
 
             boolean rewrite = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    .getBoolean(PREF_REWRITE, true);
+                    .getBoolean(PREF_REWRITE, false);
             String desktop = preferredDesktop(c, distroId);
             File tmp = tmpDir(c, distroId);
             File root = rootfsDir(c, distroId);
             File shared = sharedDir(c);
             String shell = new File(root, "bin/bash").exists() ? "/bin/bash" : "/bin/sh";
+            boolean hasNormalUser = new File(root, "home/ubuntu").exists();
+            String guestUser = hasNormalUser ? "ubuntu" : "root";
+            String guestHome = hasNormalUser ? "/home/ubuntu" : "/root";
 
             List<String> cmd = new ArrayList<>();
             cmd.add(binaryPath(c));
-            cmd.add("-u");
+            if (hasNormalUser) {
+                cmd.add("--fake-id=1000:1000");
+                cmd.add("--setuid-root");
+                cmd.add("--setgid-root");
+            } else {
+                cmd.add("-u");
+            }
             cmd.add("-l");
             if (rewrite) cmd.add("-R");
             cmd.add("--shared-proc");
             cmd.add("-w");
-            cmd.add("/root");
+            cmd.add(guestHome);
             cmd.add("-b");
-            cmd.add(shared.getPath() + ":/root/AndroidShared");
+            cmd.add(shared.getPath() + ":" + guestHome + "/AndroidShared");
             cmd.add("-E"); cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-            cmd.add("-E"); cmd.add("HOME=/root");
-            cmd.add("-E"); cmd.add("USER=root");
+            cmd.add("-E"); cmd.add("HOME=" + guestHome);
+            cmd.add("-E"); cmd.add("USER=" + guestUser);
+            cmd.add("-E"); cmd.add("LOGNAME=" + guestUser);
             cmd.add("-E"); cmd.add("TERM=xterm-256color");
             cmd.add("-E"); cmd.add("LANG=zh_CN.UTF-8");
+            cmd.add("-E"); cmd.add("TZ=" + java.util.TimeZone.getDefault().getID());
             cmd.add("-E"); cmd.add("UDROID_WIDTH=" + width);
             cmd.add("-E"); cmd.add("UDROID_HEIGHT=" + height);
             cmd.add("-E"); cmd.add("UDROID_DPI=" + dpi);
@@ -602,7 +633,8 @@ final class UbuntuRuntime {
                 if (b == null || b.length == 0) continue;
                 String s = new String(b, StandardCharsets.UTF_8);
                 if (s.contains("libchrootng.so") || s.contains("Xtigervnc") || s.contains("Xvnc")
-                        || s.contains("gnome-shell") || s.contains("weston") || s.contains("gsd-")
+                        || s.contains("gnome-shell") || s.contains("mutter-devkit") || s.contains("weston")
+                        || s.contains("pipewire") || s.contains("wireplumber") || s.contains("gsd-")
                         || s.contains("xfce4") || s.contains("pulseaudio") || s.contains("dbus-daemon")) {
                     android.os.Process.killProcess(pid);
                 }

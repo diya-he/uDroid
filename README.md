@@ -6,6 +6,8 @@
 
 受 [tiann/iDroid](https://github.com/tiann/iDroid) 启发，**uDroid** 是一款采用清爽 **Android Material Design 3（Material You）** 风格的独立 Android 应用。无需 Root、无需 AVF/pKVM、无需 `/dev/kvm`、无需 QEMU 指令模拟，在普通 Android 应用沙箱内以原生 ARM64 速度一键下载并运行多个**完整图形桌面 Linux 发行版**（Ubuntu 默认搭载完整 GNOME 桌面）。
 
+![Ubuntu 26.04 LTS GNOME 50 running natively on Android 17 via uDroid](docs/ubuntu-26.04-gnome50.png)
+
 ## 核心特性
 
 - **清爽的 Material Design 3 界面**：支持 Android 12+ Material You 动态取色、浅色/深色主题自适应、平板双列响应式卡片布局。

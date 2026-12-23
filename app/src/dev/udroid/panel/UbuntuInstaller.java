@@ -118,19 +118,20 @@ final class UbuntuInstaller {
                 "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\n", 0644);
 
         cb.onPhase("正在更新 Ubuntu 软件源...", 42);
-        runChecked(c, d.id, "apt-get update", cb);
+        runChecked(c, d.id, "mkdir -p /usr/share/qt5; dpkg --configure -a || true; apt-get update", cb);
 
-        cb.onPhase("正在安装显示服务、Mesa OpenGL 与中文环境...", 52);
+        cb.onPhase("正在安装显示服务、PipeWire 与中文环境...", 52);
         runChecked(c, d.id,
                 "apt-get install -y --no-install-recommends ca-certificates locales sudo dbus-x11 "
                         + "x11-xserver-utils x11-xkb-utils x11-utils xauth xkb-data xfonts-base "
-                        + "tigervnc-standalone-server tigervnc-tools pulseaudio weston xwayland "
-                        + "libgl1-mesa-dri libglx-mesa0 mesa-utils xclip "
+                        + "tigervnc-standalone-server tigervnc-tools pulseaudio pipewire pipewire-bin wireplumber "
+                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 mesa-utils xclip "
                         + "fonts-noto-cjk fonts-noto-color-emoji fonts-ubuntu", cb);
 
         cb.onPhase("正在安装完整 Ubuntu GNOME 桌面与核心套件...", 70);
         runChecked(c, d.id,
-                "apt-get install -y --no-install-recommends ubuntu-session gnome-shell gnome-session "
+                "mkdir -p /usr/share/qt5; "
+                        + "apt-get install -y --no-install-recommends ubuntu-session gnome-shell gnome-session "
                         + "gnome-shell-extension-ubuntu-dock gnome-shell-extension-desktop-icons-ng "
                         + "gnome-shell-extension-appindicator gnome-settings-daemon "
                         + "gnome-control-center nautilus gnome-terminal gnome-text-editor "
@@ -143,14 +144,22 @@ final class UbuntuInstaller {
                         + "gnome-shell-extension-ubuntu-dock gnome-settings-daemon gnome-control-center "
                         + "nautilus gnome-terminal gnome-text-editor gnome-system-monitor gnome-calculator "
                         + "yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon "
-                        + "language-pack-zh-hans language-pack-gnome-zh-hans falkon curl wget git vim python3",
+                        + "language-pack-zh-hans language-pack-gnome-zh-hans curl wget git vim python3; "
+                        + "apt-get install -y --no-install-recommends mutter-dev-bin 2>/dev/null || true; "
+                        + "dpkg --configure -a",
                 cb);
 
-        cb.onPhase("正在生成中文区域与 GNOME 桌面预设...", 92);
+        cb.onPhase("正在配置中文语言、用户与 GNOME 桌面预设...", 92);
         runChecked(c, d.id,
                 "sed -i 's/^# *zh_CN.UTF-8/zh_CN.UTF-8/' /etc/locale.gen; "
                         + "sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen; "
-                        + "locale-gen; update-locale LANG=zh_CN.UTF-8; apt-get clean", cb);
+                        + "locale-gen; update-locale LANG=zh_CN.UTF-8; "
+                        + "if ! id -u ubuntu >/dev/null 2>&1; then groupadd -g 1000 ubuntu 2>/dev/null || true; useradd -m -u 1000 -g 1000 -s /bin/bash ubuntu 2>/dev/null || true; fi; "
+                        + "mkdir -p /etc/sudoers.d /home/ubuntu/Desktop /home/ubuntu/AndroidShared; "
+                        + "echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/99-ubuntu-nopasswd; "
+                        + "chmod 440 /etc/sudoers.d/99-ubuntu-nopasswd; "
+                        + "chown -R 1000:1000 /home/ubuntu 2>/dev/null || true; "
+                        + "apt-get clean", cb);
     }
 
     private static void provisionDebian(Context c, DistroCatalog.Distro d, String mirror, Callback cb) throws IOException {

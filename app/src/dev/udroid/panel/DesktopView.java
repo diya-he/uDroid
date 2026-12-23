@@ -177,25 +177,15 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                     if (frameBitmap != null && !dstRect.isEmpty()) {
                         srcRect.set(0, 0, fbW, fbH);
                         canvas.drawBitmap(frameBitmap, srcRect, dstRect, blitPaint);
-                        if (showCursor) {
+                        if (showCursor && cursorBitmap != null) {
                             float sx = dstRect.left + (cursorX / (float) fbW) * dstRect.width();
                             float sy = dstRect.top + (cursorY / (float) fbH) * dstRect.height();
                             float scale = dstRect.width() / (float) fbW;
-                            if (cursorBitmap != null) {
-                                canvas.save();
-                                canvas.translate(sx - cursorHotX * scale, sy - cursorHotY * scale);
-                                canvas.scale(scale, scale);
-                                canvas.drawBitmap(cursorBitmap, 0, 0, blitPaint);
-                                canvas.restore();
-                            } else {
-                                canvas.save();
-                                canvas.translate(sx, sy);
-                                float cs = Math.max(1f, scale);
-                                canvas.scale(cs, cs);
-                                canvas.drawPath(defaultCursorPath, cursorFill);
-                                canvas.drawPath(defaultCursorPath, cursorStroke);
-                                canvas.restore();
-                            }
+                            canvas.save();
+                            canvas.translate(sx - cursorHotX * scale, sy - cursorHotY * scale);
+                            canvas.scale(scale, scale);
+                            canvas.drawBitmap(cursorBitmap, 0, 0, blitPaint);
+                            canvas.restore();
                         }
                     }
                 }

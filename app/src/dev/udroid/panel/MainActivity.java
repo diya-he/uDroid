@@ -401,7 +401,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showMenuDialog() {
-        boolean rewrite = prefs.getBoolean(UbuntuRuntime.PREF_REWRITE, true);
+        boolean rewrite = prefs.getBoolean(UbuntuRuntime.PREF_REWRITE, false);
         String de = UbuntuRuntime.preferredDesktop(this, distro.id);
         boolean canSwitchDe = UbuntuRuntime.hasGnome(this, distro.id) && UbuntuRuntime.hasXfce(this, distro.id);
 
