@@ -27,7 +27,9 @@ import java.util.List;
  */
 final class UbuntuRuntime {
     static final int VNC_PORT = 15901;
+    static final int BRIDGE_PORT = DirectBridgeClient.BRIDGE_PORT;
     static final int AUDIO_PORT = 14714;
+    static final String SHM_REL_PATH = "tmp/.udroid_fb";
     static final String PREFS = "udroid_prefs";
     static final String PREF_REWRITE = "use_svc_rewrite";
     static final String PREF_SCALE = "display_scale";
@@ -42,6 +44,7 @@ final class UbuntuRuntime {
     private static final Object LOCK = new Object();
     private static Process sessionProcess;
     private static volatile String activeDistroId;
+    private static volatile boolean activeUsesDirectBridge;
     private static final ArrayDeque<String> LOG_RING = new ArrayDeque<>(300);
     private static volatile LogSink activeLogSink;
 
@@ -98,9 +101,26 @@ final class UbuntuRuntime {
         File root = rootfsDir(c, distroId);
         if (!installedMarker(c, distroId).exists()) return false;
         boolean hasShell = new File(root, "bin/bash").exists() || new File(root, "bin/sh").exists();
-        boolean hasVnc = new File(root, "usr/bin/Xtigervnc").exists()
+        boolean hasDisplay = new File(root, "usr/bin/gnome-shell").exists()
+                || new File(root, "usr/bin/Xtigervnc").exists()
                 || new File(root, "usr/bin/Xvnc").exists();
-        return hasShell && hasVnc;
+        return hasShell && hasDisplay;
+    }
+
+    static boolean shouldUseDirectBridge(Context c, String distroId) {
+        if (!"gnome".equals(preferredDesktop(c, distroId))) return false;
+        File root = rootfsDir(c, distroId);
+        return new File(root, "usr/bin/gnome-shell").exists()
+                && new File(root, "usr/bin/pipewire").exists()
+                && new File(root, "usr/lib/aarch64-linux-gnu/libpipewire-0.3.so.0").exists();
+    }
+
+    static boolean isDirectBridgeActive() {
+        return activeUsesDirectBridge;
+    }
+
+    static File shmFile(Context c, String distroId) {
+        return new File(rootfsDir(c, distroId), SHM_REL_PATH);
     }
 
     static String activeDistroId() {
@@ -298,25 +318,34 @@ final class UbuntuRuntime {
         writeFileQuiet(new File(extDir, "extension.js"), js, 0644);
     }
 
-    /** Ensures Chromium & VS Code have rootless sandbox/GPU flags configured for both fresh and existing installs. */
+    /** Ensures Chromium & VS Code have rootless sandbox/GPU/Wayland flags configured for both fresh and existing installs. */
     private static void configureDesktopApps(Context c, String distroId) {
         File root = rootfsDir(c, distroId);
         File chromDir = new File(root, "etc/chromium.d");
         if (chromDir.isDirectory()) {
             String flags = "# Managed by uDroid: smooth software rasterization + Wayland IME + rootless chroot-ng flags\n"
+                    + "OZONE_FLAG=\"--ozone-platform-hint=auto\"\n"
+                    + "if [ -n \"$WAYLAND_DISPLAY\" ]; then OZONE_FLAG=\"--ozone-platform=wayland\"; fi\n"
                     + "export CHROMIUM_FLAGS=\"$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage "
                     + "--disable-gpu --disable-gpu-rasterization --enable-wayland-ime "
-                    + "--password-store=basic --lang=zh-CN --ozone-platform-hint=auto\"\n";
+                    + "--password-store=basic --lang=zh-CN $OZONE_FLAG\"\n";
             writeFileQuiet(new File(chromDir, "99-udroid"), flags, 0644);
         }
         if (new File(root, "usr/bin/chromium").exists()) {
             writeFileQuiet(new File(root, "usr/local/bin/google-chrome"),
                     "#!/bin/sh\nexec /usr/bin/chromium \"$@\"\n", 0755);
         }
-        if (new File(root, "usr/share/code/bin/code").exists()) {
-            writeFileQuiet(new File(root, "usr/local/bin/code"),
-                    "#!/bin/sh\nexec /usr/share/code/bin/code --no-sandbox --disable-gpu-sandbox "
-                            + "--disable-gpu --disable-dev-shm-usage --enable-wayland-ime --ozone-platform-hint=auto \"$@\"\n", 0755);
+        if (new File(root, "usr/share/code/code").exists()) {
+            String codeLauncher = "#!/bin/sh\n"
+                    + "OZONE_FLAG=\"--ozone-platform-hint=auto\"\n"
+                    + "if [ -n \"$WAYLAND_DISPLAY\" ]; then\n"
+                    + "  OZONE_FLAG=\"--ozone-platform=wayland\"\n"
+                    + "  unset DISPLAY\n"
+                    + "fi\n"
+                    + "exec /usr/share/code/code --no-sandbox --disable-gpu --disable-dev-shm-usage "
+                    + "--enable-wayland-ime $OZONE_FLAG \"$@\"\n";
+            writeFileQuiet(new File(root, "usr/local/bin/udroid-code"), codeLauncher, 0755);
+            writeFileQuiet(new File(root, "usr/local/bin/code"), codeLauncher, 0755);
         }
         String[] codeDesktops = new String[] {
                 "usr/share/applications/com.microsoft.VSCode.desktop",
@@ -330,17 +359,38 @@ final class UbuntuRuntime {
             try {
                 byte[] data = java.nio.file.Files.readAllBytes(df.toPath());
                 String text = new String(data, StandardCharsets.UTF_8);
-                if (text.contains("/usr/share/code/code") && !text.contains("--enable-wayland-ime")) {
-                    String base = text.replace(
-                            "Exec=/usr/share/code/code --no-sandbox --disable-gpu-sandbox --disable-gpu --disable-dev-shm-usage --ozone-platform-hint=auto",
-                            "Exec=/usr/share/code/code");
-                    String patched = base.replace(
-                            "Exec=/usr/share/code/code",
-                            "Exec=/usr/share/code/code --no-sandbox --disable-gpu-sandbox --disable-gpu --disable-dev-shm-usage --enable-wayland-ime --ozone-platform-hint=auto");
+                if (!text.contains("/usr/local/bin/udroid-code")) {
+                    String patched = text
+                            .replace(" --no-sandbox", "")
+                            .replace(" --disable-gpu-sandbox", "")
+                            .replace(" --disable-gpu", "")
+                            .replace(" --disable-dev-shm-usage", "")
+                            .replace(" --enable-wayland-ime", "")
+                            .replace(" --ozone-platform-hint=auto", "")
+                            .replace("Exec=/usr/share/code/code", "Exec=/usr/local/bin/udroid-code");
                     writeFileQuiet(df, patched, 0644);
                 }
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static void installAssetBinary(Context c, String assetName, File dst, int mode) {
+        try (java.io.InputStream in = c.getAssets().open(assetName)) {
+            File p = dst.getParentFile();
+            if (p != null && !p.exists()) p.mkdirs();
+            File tmp = new File(dst.getPath() + ".tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            }
+            Os.chmod(tmp.getPath(), mode);
+            if (dst.exists()) dst.delete();
+            tmp.renameTo(dst);
+            Os.chmod(dst.getPath(), mode);
+        } catch (Throwable e) {
+            Log.w(UdroidApp.TAG, "installAssetBinary skipped (" + assetName + "): " + e.getMessage());
         }
     }
 
@@ -350,17 +400,20 @@ final class UbuntuRuntime {
         if (!bin.exists()) bin.mkdirs();
         installGnomeFixExtension(c, distroId);
         configureDesktopApps(c, distroId);
+        installAssetBinary(c, "udroid-bridge-arm64", new File(bin, "udroid-bridge"), 0755);
+        installAssetBinary(c, "udroid-sudo-arm64", new File(bin, "sudo"), 06755);
         String shellBang = new File(rootfsDir(c, distroId), "bin/bash").exists() ? "#!/bin/bash" : "#!/bin/sh";
 
         File gnomeScript = new File(bin, "udroid-gnome-session");
         String gnomeBody = shellBang + "\n"
                 + "printf '%s' \"$DBUS_SESSION_BUS_ADDRESS\" > /tmp/.udroid_dbus_addr\n"
                 + "[ -f /etc/profile.d/udroid-proxy.sh ] && . /etc/profile.d/udroid-proxy.sh\n"
-                + "INIT_MARK=\"$HOME/.udroid_gnome_init_v4\"\n"
+                + "INIT_MARK=\"$HOME/.udroid_gnome_init_v5\"\n"
                 + "if [ ! -f \"$INIT_MARK\" ]; then\n"
                 + "  gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface gtk-theme 'Yaru-dark' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface icon-theme 'Yaru' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface cursor-size 24 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface document-font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface monospace-font-name 'Ubuntu Mono 12' 2>/dev/null || true\n"
@@ -370,6 +423,8 @@ final class UbuntuRuntime {
                 + "  gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true\n"
+                + "  gsettings set org.freedesktop.Tracker3.Miner.Files crawling-interval -2 2>/dev/null || true\n"
+                + "  gsettings set org.freedesktop.Tracker3.Miner.Files enable-monitors false 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.shell enabled-extensions \"['udroid-fix@udroid', 'ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com']\" 2>/dev/null || true\n"
                 + "  if [ -f /usr/share/ibus/component/libpinyin.xml ]; then\n"
@@ -393,7 +448,28 @@ final class UbuntuRuntime {
                 + "for gsd in /usr/libexec/gsd-xsettings /usr/libexec/gsd-keyboard /usr/libexec/gsd-media-keys /usr/libexec/gsd-sound /usr/libexec/gsd-datetime /usr/libexec/gsd-housekeeping; do\n"
                 + "  [ -x \"$gsd\" ] && \"$gsd\" >/dev/null 2>&1 &\n"
                 + "done\n"
-                + "if [ \"$UDROID_GNOME_BACKEND\" = \"devkit\" ]; then\n"
+                + "if [ \"$UDROID_GNOME_BACKEND\" = \"headless\" ]; then\n"
+                + "  if command -v pipewire >/dev/null 2>&1; then\n"
+                + "    rm -f \"$XDG_RUNTIME_DIR/pipewire-0\" \"$XDG_RUNTIME_DIR/pipewire-0-manager\" 2>/dev/null || true\n"
+                + "    pipewire >/tmp/pipewire.log 2>&1 &\n"
+                + "    p=0; while [ \"$p\" -lt 40 ]; do [ -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && break; sleep 0.05; p=$((p + 1)); done\n"
+                + "    sleep 0.1\n"
+                + "    if command -v wireplumber >/dev/null 2>&1; then\n"
+                + "      wireplumber >/tmp/wireplumber.log 2>&1 &\n"
+                + "      sleep 0.2\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
+                + "    gnome-shell --headless \"$UDROID_SHELL_MODE\" &\n"
+                + "  else\n"
+                + "    gnome-shell --headless &\n"
+                + "  fi\n"
+                + "  GS_PID=$!\n"
+                + "  /usr/local/bin/udroid-bridge --port \"${UDROID_BRIDGE_PORT:-15902}\" --width \"${UDROID_WIDTH:-1480}\" --height \"${UDROID_HEIGHT:-924}\" --shm /tmp/.udroid_fb &\n"
+                + "  BR_PID=$!\n"
+                + "  wait \"$GS_PID\"\n"
+                + "  kill \"$BR_PID\" 2>/dev/null || true\n"
+                + "elif [ \"$UDROID_GNOME_BACKEND\" = \"devkit\" ]; then\n"
                 + "  if command -v pipewire >/dev/null 2>&1; then\n"
                 + "    rm -f \"$XDG_RUNTIME_DIR/pipewire-0\" \"$XDG_RUNTIME_DIR/pipewire-0-manager\" 2>/dev/null || true\n"
                 + "    pipewire >/tmp/pipewire.log 2>&1 &\n"
@@ -430,7 +506,7 @@ final class UbuntuRuntime {
                 + "export XDG_DATA_HOME=\"$HOME/.local/share\"\n"
                 + "export LIBGL_ALWAYS_SOFTWARE=1\n"
                 + "export GALLIUM_DRIVER=llvmpipe\n"
-                + "export LP_NUM_THREADS=8\n"
+                + "export LP_NUM_THREADS=4\n"
                 + "export MESA_NO_ERROR=1\n"
                 + "export GSK_RENDERER=cairo\n"
                 + "export GDK_BACKEND=x11\n"
@@ -438,6 +514,7 @@ final class UbuntuRuntime {
                 + "export GTK_IM_MODULE=ibus\n"
                 + "export QT_IM_MODULE=ibus\n"
                 + "export XMODIFIERS=@im=ibus\n"
+                + "export XCURSOR_SIZE=24\n"
                 + "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
                 + "export NO_AT_BRIDGE=1\n"
                 + "[ -f /etc/profile.d/udroid-proxy.sh ] && . /etc/profile.d/udroid-proxy.sh\n"
@@ -451,31 +528,10 @@ final class UbuntuRuntime {
                 + "H=${UDROID_HEIGHT:-924}\n"
                 + "DPI=${UDROID_DPI:-120}\n"
                 + "VNC_PORT=${UDROID_VNC_PORT:-" + VNC_PORT + "}\n"
+                + "BRIDGE_PORT=${UDROID_BRIDGE_PORT:-" + BRIDGE_PORT + "}\n"
                 + "AUDIO_PORT=${UDROID_AUDIO_PORT:-" + AUDIO_PORT + "}\n"
                 + "DE=${UDROID_DESKTOP:-" + d.defaultDesktop + "}\n"
-                + "VNCBIN=$(command -v Xtigervnc || command -v Xvnc)\n"
-                + "\n"
-                + "echo \"[uDroid] Starting ${VNCBIN} ${W}x${H} @ ${DPI}dpi on 127.0.0.1:${VNC_PORT} (DE=${DE}, user=${USER})\"\n"
-                + "\"$VNCBIN\" :1 -localhost yes -rfbport \"${VNC_PORT}\" -SecurityTypes None \\\n"
-                + "  -geometry \"${W}x${H}\" -depth 24 -dpi \"${DPI}\" -AlwaysShared \\\n"
-                + "  -AcceptSetDesktopSize=1 -FrameRate=60 -ZlibLevel 1 +extension GLX +extension RANDR +extension RENDER \\\n"
-                + "  -desktop \"" + d.name + " (uDroid)\" &\n"
-                + "VNC_PID=$!\n"
-                + "\n"
-                + "i=0\n"
-                + "while [ \"$i\" -lt 60 ]; do\n"
-                + "  [ -S /tmp/.X11-unix/X1 ] && break\n"
-                + "  sleep 0.1\n"
-                + "  i=$((i + 1))\n"
-                + "done\n"
-                + "\n"
-                + "if ! kill -0 \"$VNC_PID\" 2>/dev/null; then\n"
-                + "  echo '[uDroid] ERROR: Xtigervnc exited prematurely'\n"
-                + "  exit 1\n"
-                + "fi\n"
-                + "\n"
-                + "xset -dpms s off s noblank 2>/dev/null || true\n"
-                + "xsetroot -solid '#2C001E' 2>/dev/null || true\n"
+                + "DIRECT=${UDROID_DIRECT_BRIDGE:-0}\n"
                 + "\n"
                 + "if command -v dbus-daemon >/dev/null 2>&1; then\n"
                 + "  cat > /tmp/udroid-sysdbus.conf << 'DBUSEOF'\n"
@@ -502,11 +558,58 @@ final class UbuntuRuntime {
                 + "if command -v pulseaudio >/dev/null 2>&1; then\n"
                 + "  pulseaudio --kill 2>/dev/null || true\n"
                 + "  pulseaudio --start --exit-idle-time=-1 --disallow-exit --log-target=stderr 2>/dev/null || true\n"
-                + "  sleep 0.2\n"
+                + "  sleep 0.15\n"
                 + "  pactl load-module module-null-sink sink_name=udroid_sink sink_properties=device.description=uDroid_Speaker 2>/dev/null || true\n"
                 + "  pactl set-default-sink udroid_sink 2>/dev/null || true\n"
                 + "  pactl load-module module-simple-protocol-tcp rate=48000 format=s16le channels=2 source=udroid_sink.monitor record=true port=\"${AUDIO_PORT}\" listen=127.0.0.1 2>/dev/null || true\n"
                 + "fi\n"
+                + "\n"
+                + "if [ \"$DIRECT\" = \"1\" ] && [ \"$DE\" = \"gnome\" ] && [ -x /usr/local/bin/udroid-bridge ] && command -v gnome-shell >/dev/null 2>&1; then\n"
+                + "  echo \"[uDroid] Direct Zero-Copy SHM Mode: GNOME --headless + PipeWire + udroid-bridge (${W}x${H}, port=${BRIDGE_PORT})\"\n"
+                + "  if [ -d /usr/share/ubuntu ]; then\n"
+                + "    export XDG_CURRENT_DESKTOP=ubuntu:GNOME\n"
+                + "    export DESKTOP_SESSION=ubuntu\n"
+                + "    export GNOME_SHELL_SESSION_MODE=ubuntu\n"
+                + "    export XDG_DATA_DIRS=/usr/share/ubuntu:/usr/local/share:/usr/share\n"
+                + "    export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg\n"
+                + "    export UDROID_SHELL_MODE=--mode=ubuntu\n"
+                + "  else\n"
+                + "    export XDG_CURRENT_DESKTOP=GNOME\n"
+                + "    export DESKTOP_SESSION=gnome\n"
+                + "    export UDROID_SHELL_MODE=\n"
+                + "  fi\n"
+                + "  unset DISPLAY\n"
+                + "  export XDG_SESSION_TYPE=wayland\n"
+                + "  export GDK_BACKEND=wayland,x11\n"
+                + "  export QT_QPA_PLATFORM='wayland;xcb'\n"
+                + "  export UDROID_GNOME_BACKEND=headless\n"
+                + "  dbus-run-session -- /usr/local/bin/udroid-gnome-session\n"
+                + "  kill \"$SDBUS_PID\" 2>/dev/null || true\n"
+                + "  exit 0\n"
+                + "fi\n"
+                + "\n"
+                + "VNCBIN=$(command -v Xtigervnc || command -v Xvnc)\n"
+                + "echo \"[uDroid] Starting ${VNCBIN} ${W}x${H} @ ${DPI}dpi on 127.0.0.1:${VNC_PORT} (DE=${DE}, user=${USER})\"\n"
+                + "\"$VNCBIN\" :1 -localhost yes -rfbport \"${VNC_PORT}\" -SecurityTypes None \\\n"
+                + "  -geometry \"${W}x${H}\" -depth 24 -dpi \"${DPI}\" -AlwaysShared \\\n"
+                + "  -AcceptSetDesktopSize=1 -FrameRate=60 -ZlibLevel 1 +extension GLX +extension RANDR +extension RENDER \\\n"
+                + "  -desktop \"" + d.name + " (uDroid)\" &\n"
+                + "VNC_PID=$!\n"
+                + "\n"
+                + "i=0\n"
+                + "while [ \"$i\" -lt 60 ]; do\n"
+                + "  [ -S /tmp/.X11-unix/X1 ] && break\n"
+                + "  sleep 0.05\n"
+                + "  i=$((i + 1))\n"
+                + "done\n"
+                + "\n"
+                + "if ! kill -0 \"$VNC_PID\" 2>/dev/null; then\n"
+                + "  echo '[uDroid] ERROR: Xtigervnc exited prematurely'\n"
+                + "  exit 1\n"
+                + "fi\n"
+                + "\n"
+                + "xset -dpms s off s noblank 2>/dev/null || true\n"
+                + "xsetroot -solid '#2C001E' 2>/dev/null || true\n"
                 + "\n"
                 + "if [ \"$DE\" = \"gnome\" ] && command -v gnome-shell >/dev/null 2>&1; then\n"
                 + "  echo '[uDroid] Launching Full GNOME Desktop...'\n"
@@ -576,6 +679,8 @@ final class UbuntuRuntime {
             boolean rewrite = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .getBoolean(PREF_REWRITE, true);
             String desktop = preferredDesktop(c, distroId);
+            boolean useDirect = shouldUseDirectBridge(c, distroId);
+            activeUsesDirectBridge = useDirect;
             File tmp = tmpDir(c, distroId);
             File root = rootfsDir(c, distroId);
             File shared = sharedDir(c);
@@ -611,13 +716,16 @@ final class UbuntuRuntime {
             cmd.add("-E"); cmd.add("UDROID_HEIGHT=" + height);
             cmd.add("-E"); cmd.add("UDROID_DPI=" + dpi);
             cmd.add("-E"); cmd.add("UDROID_VNC_PORT=" + VNC_PORT);
+            cmd.add("-E"); cmd.add("UDROID_BRIDGE_PORT=" + BRIDGE_PORT);
             cmd.add("-E"); cmd.add("UDROID_AUDIO_PORT=" + AUDIO_PORT);
             cmd.add("-E"); cmd.add("UDROID_DESKTOP=" + desktop);
+            cmd.add("-E"); cmd.add("UDROID_DIRECT_BRIDGE=" + (useDirect ? "1" : "0"));
             cmd.add(root.getPath());
             cmd.add(shell);
             cmd.add("/usr/local/bin/udroid-session");
 
-            appendLog("[uDroid] Booting " + distroId + " (" + desktop + ", "
+            appendLog("[uDroid] Booting " + distroId + " (" + desktop
+                    + (useDirect ? ", direct-SHM" : ", VNC") + ", "
                     + (rewrite ? "svc-rewrite + SIGSYS" : "SIGSYS") + ")");
             try {
                 ProcessBuilder pb = new ProcessBuilder(cmd);
@@ -801,13 +909,16 @@ final class UbuntuRuntime {
             if (pid == myPid) continue;
             try {
                 byte[] b = readSmallFile(new File(f, "cmdline"));
-                if (b == null || b.length == 0) continue;
-                String s = new String(b, StandardCharsets.UTF_8);
-                if (s.contains("libchrootng.so") || s.contains("Xtigervnc") || s.contains("Xvnc")
+                byte[] cb = readSmallFile(new File(f, "comm"));
+                String s = (b != null ? new String(b, StandardCharsets.UTF_8) : "")
+                        + " " + (cb != null ? new String(cb, StandardCharsets.UTF_8) : "");
+                if (s.contains("libchrootng.so") || s.contains("udroid-bridge")
+                        || s.contains("Xtigervnc") || s.contains("Xvnc")
                         || s.contains("gnome-shell") || s.contains("mutter-devkit") || s.contains("weston")
                         || s.contains("pipewire") || s.contains("wireplumber") || s.contains("gsd-")
-                        || s.contains("ibus") || s.contains("xfce4") || s.contains("pulseaudio")
-                        || s.contains("dbus-daemon")) {
+                        || s.contains("ibus") || s.contains("localsearch") || s.contains("xfce4")
+                        || s.contains("pulseaudio") || s.contains("dbus-daemon")
+                        || s.contains("/usr/share/code") || s.contains("chromium")) {
                     android.os.Process.killProcess(pid);
                 }
             } catch (Throwable ignored) {

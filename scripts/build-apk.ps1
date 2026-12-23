@@ -21,10 +21,15 @@ Write-Host "[1/6] Compiling resources with aapt2..."
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 
 Write-Host "[2/6] Linking base.apk..."
+$AssetArgs = @()
+if (Test-Path "$Root\app\assets") {
+    $AssetArgs = @("-A", "$Root\app\assets")
+}
 & $Aapt2 link --debug-mode -o "$Out\base.apk" -I $Jar `
     --manifest "$Root\app\AndroidManifest.xml" `
     --java "$Out\gen" `
-    --version-code 3 --version-name "0.1.2" `
+    --version-code 4 --version-name "0.2.0" `
+    @AssetArgs `
     "$Out\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 

@@ -64,7 +64,7 @@ final class AudioBridge {
     private void loop() {
         int minBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNELS, ENCODING);
         int bufSize = Math.max(minBuf * 2, 16384);
-        byte[] chunk = new byte[4096];
+        byte[] chunk = new byte[16384];
 
         while (running) {
             Socket s = null;

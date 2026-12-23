@@ -45,6 +45,7 @@ public final class MainActivity extends Activity {
     private TextView bootTitle;
     private TextView bootLogLine;
 
+    private DirectBridgeClient bridge;
     private RfbClient rfb;
     private AudioBridge audio;
     private SharedPreferences prefs;
@@ -90,6 +91,11 @@ public final class MainActivity extends Activity {
         desktopView.setInputTarget(new DesktopView.InputTarget() {
             @Override
             public void onPointer(int x, int y, int buttonMask) {
+                DirectBridgeClient b = bridge;
+                if (b != null) {
+                    b.sendPointer(x, y, buttonMask);
+                    return;
+                }
                 RfbClient c = rfb;
                 if (c != null) c.sendPointer(x, y, buttonMask);
             }
@@ -107,6 +113,11 @@ public final class MainActivity extends Activity {
         controls = new DesktopControls(this, new DesktopControls.Host() {
             @Override
             public void onKeySym(int keySym, boolean down) {
+                DirectBridgeClient b = bridge;
+                if (b != null) {
+                    b.sendKey(keySym, down);
+                    return;
+                }
                 RfbClient c = rfb;
                 if (c != null) c.sendKey(keySym, down);
             }
@@ -209,11 +220,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (desktopView != null) desktopView.onResume();
         if (immersive != null) immersive.apply();
     }
 
     @Override
     protected void onPause() {
+        if (desktopView != null) desktopView.onPause();
         if (immersive != null) immersive.cancel();
         super.onPause();
     }
@@ -227,6 +240,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         UbuntuRuntime.setLogSink(null);
+        if (bridge != null) { bridge.stop(); bridge = null; }
         if (rfb != null) { rfb.stop(); rfb = null; }
         if (audio != null) { audio.stop(); audio = null; }
         super.onDestroy();
@@ -271,66 +285,113 @@ public final class MainActivity extends Activity {
     }
 
     private void startClients() {
-        if (rfb != null) rfb.stop();
-        rfb = new RfbClient("127.0.0.1", UbuntuRuntime.VNC_PORT, new RfbClient.Listener() {
-            @Override
-            public void onConnected(int width, int height, String name) {
-                main.post(() -> {
-                    bootTitle.setText("已连接 " + name + " (" + width + "×" + height + ")");
-                    if (lastViewW > 0 && lastViewH > 0) applyDynamicResolution(lastViewW, lastViewH);
-                });
-            }
+        if (bridge != null) { bridge.stop(); bridge = null; }
+        if (rfb != null) { rfb.stop(); rfb = null; }
 
-            @Override
-            public void onFrameUpdated(int[] pixels, int fbWidth, int fbHeight, Rect dirty) {
-                desktopView.updateFrame(pixels, fbWidth, fbHeight, dirty);
-                if (!firstFrameShown) {
-                    firstFrameShown = true;
-                    main.post(() -> bootOverlay.animate()
-                            .alpha(0f).setDuration(260)
-                            .withEndAction(() -> bootOverlay.setVisibility(View.GONE))
-                            .start());
+        if (UbuntuRuntime.isDirectBridgeActive()) {
+            bridge = new DirectBridgeClient("127.0.0.1", UbuntuRuntime.BRIDGE_PORT,
+                    UbuntuRuntime.shmFile(this, distro.id), new DirectBridgeClient.Listener() {
+                @Override
+                public void onConnected(int width, int height) {
+                    main.post(() -> {
+                        bootTitle.setText("直连零拷贝桌面 (" + width + "×" + height + ")");
+                        if (lastViewW > 0 && lastViewH > 0) applyDynamicResolution(lastViewW, lastViewH);
+                    });
                 }
-            }
 
-            @Override
-            public void onDesktopResized(int width, int height) {
-                desktopView.onDesktopResized(width, height);
-            }
-
-            @Override
-            public void onCursorUpdated(Bitmap cursor, int hotX, int hotY) {
-                desktopView.updateCursor(cursor, hotX, hotY);
-            }
-
-            @Override
-            public void onCursorMoved(int x, int y) {
-                desktopView.moveCursorFromServer(x, y);
-            }
-
-            @Override
-            public void onClipboardText(String text) {
-                main.post(() -> {
-                    ClipboardManager cm = getSystemService(ClipboardManager.class);
-                    if (cm != null && text != null && !text.isEmpty()) {
-                        cm.setPrimaryClip(ClipData.newPlainText(distro.name, text));
+                @Override
+                public void onShmFrameDirty(java.nio.ByteBuffer shmBuf, int fbOffset, int fbW, int fbH,
+                                            int format, int dx, int dy, int dw, int dh) {
+                    desktopView.updateShmFrame(shmBuf, fbOffset, fbW, fbH, format, dx, dy, dw, dh);
+                    if (!firstFrameShown) {
+                        firstFrameShown = true;
+                        main.post(() -> bootOverlay.animate()
+                                .alpha(0f).setDuration(220)
+                                .withEndAction(() -> bootOverlay.setVisibility(View.GONE))
+                                .start());
                     }
-                });
-            }
+                }
 
-            @Override
-            public void onDisconnected(String reason) {
-                main.post(() -> {
-                    bootTitle.setText("正在重新连接桌面 (" + reason + ")...");
-                    if (!UbuntuRuntime.isDesktopRunning()) {
-                        firstFrameShown = false;
-                        bootOverlay.setVisibility(View.VISIBLE);
-                        bootOverlay.setAlpha(1f);
+                @Override
+                public void onCursorUpdated(boolean visible, int hotX, int hotY, int cw, int ch,
+                                            int format, java.nio.ByteBuffer shmBuf, int cursorOffset) {
+                    desktopView.updateShmCursor(visible, hotX, hotY, cw, ch, format, shmBuf, cursorOffset);
+                }
+
+                @Override
+                public void onDisconnected(String reason) {
+                    main.post(() -> {
+                        bootTitle.setText("正在重新连接桌面 (" + reason + ")...");
+                        if (!UbuntuRuntime.isDesktopRunning()) {
+                            firstFrameShown = false;
+                            bootOverlay.setVisibility(View.VISIBLE);
+                            bootOverlay.setAlpha(1f);
+                        }
+                    });
+                }
+            });
+            bridge.start();
+        } else {
+            rfb = new RfbClient("127.0.0.1", UbuntuRuntime.VNC_PORT, new RfbClient.Listener() {
+                @Override
+                public void onConnected(int width, int height, String name) {
+                    main.post(() -> {
+                        bootTitle.setText("已连接 " + name + " (" + width + "×" + height + ")");
+                        if (lastViewW > 0 && lastViewH > 0) applyDynamicResolution(lastViewW, lastViewH);
+                    });
+                }
+
+                @Override
+                public void onFrameUpdated(int[] pixels, int fbWidth, int fbHeight, Rect dirty) {
+                    desktopView.updateFrame(pixels, fbWidth, fbHeight, dirty);
+                    if (!firstFrameShown) {
+                        firstFrameShown = true;
+                        main.post(() -> bootOverlay.animate()
+                                .alpha(0f).setDuration(260)
+                                .withEndAction(() -> bootOverlay.setVisibility(View.GONE))
+                                .start());
                     }
-                });
-            }
-        });
-        rfb.start();
+                }
+
+                @Override
+                public void onDesktopResized(int width, int height) {
+                    desktopView.onDesktopResized(width, height);
+                }
+
+                @Override
+                public void onCursorUpdated(Bitmap cursor, int hotX, int hotY) {
+                    desktopView.updateCursor(cursor, hotX, hotY);
+                }
+
+                @Override
+                public void onCursorMoved(int x, int y) {
+                    desktopView.moveCursorFromServer(x, y);
+                }
+
+                @Override
+                public void onClipboardText(String text) {
+                    main.post(() -> {
+                        ClipboardManager cm = getSystemService(ClipboardManager.class);
+                        if (cm != null && text != null && !text.isEmpty()) {
+                            cm.setPrimaryClip(ClipData.newPlainText(distro.name, text));
+                        }
+                    });
+                }
+
+                @Override
+                public void onDisconnected(String reason) {
+                    main.post(() -> {
+                        bootTitle.setText("正在重新连接桌面 (" + reason + ")...");
+                        if (!UbuntuRuntime.isDesktopRunning()) {
+                            firstFrameShown = false;
+                            bootOverlay.setVisibility(View.VISIBLE);
+                            bootOverlay.setAlpha(1f);
+                        }
+                    });
+                }
+            });
+            rfb.start();
+        }
 
         if (audio != null) audio.stop();
         audio = new AudioBridge(UbuntuRuntime.AUDIO_PORT);
@@ -338,15 +399,44 @@ public final class MainActivity extends Activity {
     }
 
     private void applyDynamicResolution(int viewW, int viewH) {
-        if (viewW <= 0 || viewH <= 0 || rfb == null) return;
+        if (viewW <= 0 || viewH <= 0) return;
         int targetW = Math.max(640, Math.round(viewW / displayScale) & ~1);
         int targetH = Math.max(480, Math.round(viewH / displayScale) & ~1);
-        rfb.requestResize(targetW, targetH);
+        DirectBridgeClient b = bridge;
+        if (b != null) {
+            b.requestResize(targetW, targetH);
+            return;
+        }
+        RfbClient c = rfb;
+        if (c != null) c.requestResize(targetW, targetH);
+    }
+
+    private void sendKeyPair(int keySym) {
+        DirectBridgeClient b = bridge;
+        if (b != null) {
+            b.sendKey(keySym, true);
+            b.sendKey(keySym, false);
+            return;
+        }
+        RfbClient c = rfb;
+        if (c != null) {
+            c.sendKey(keySym, true);
+            c.sendKey(keySym, false);
+        }
+    }
+
+    private void sendKeyRaw(int keySym, boolean down) {
+        DirectBridgeClient b = bridge;
+        if (b != null) {
+            b.sendKey(keySym, down);
+            return;
+        }
+        RfbClient c = rfb;
+        if (c != null) c.sendKey(keySym, down);
     }
 
     private void sendCommittedText(String text) {
-        RfbClient c = rfb;
-        if (c == null || text == null || text.isEmpty()) return;
+        if (text == null || text.isEmpty()) return;
         boolean hasNonAscii = false;
         for (int i = 0; i < text.length(); i++) {
             if (text.charAt(i) > 0x7F) {
@@ -359,10 +449,7 @@ public final class MainActivity extends Activity {
                 int cp = text.codePointAt(i);
                 i += Character.charCount(cp);
                 int sym = X11KeyMap.unicodeToKeySym(cp);
-                if (sym != 0) {
-                    c.sendKey(sym, true);
-                    c.sendKey(sym, false);
-                }
+                if (sym != 0) sendKeyPair(sym);
             }
             return;
         }
@@ -371,13 +458,9 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             UbuntuRuntime.syncClipboardBlocking(MainActivity.this, distro.id, payload);
             try { Thread.sleep(45); } catch (InterruptedException ignored) {}
-            RfbClient client = rfb;
-            if (client != null) {
-                client.sendKey(X11KeyMap.XK_CONTROL_L, true);
-                client.sendKey('v', true);
-                client.sendKey('v', false);
-                client.sendKey(X11KeyMap.XK_CONTROL_L, false);
-            }
+            sendKeyRaw(X11KeyMap.XK_CONTROL_L, true);
+            sendKeyPair('v');
+            sendKeyRaw(X11KeyMap.XK_CONTROL_L, false);
         }, "udroid-ime-paste").start();
     }
 
@@ -393,8 +476,7 @@ public final class MainActivity extends Activity {
         if (cs == null || cs.length() == 0) return;
         String txt = cs.toString();
         RfbClient c = rfb;
-        if (c == null) return;
-        c.sendClipboard(txt);
+        if (c != null) c.sendClipboard(txt);
         UbuntuRuntime.syncClipboardToX11Async(this, distro.id, txt);
         if (txt.length() <= 120 && !txt.contains("\n") && !txt.contains("\r")) {
             sendCommittedText(txt);
@@ -406,12 +488,13 @@ public final class MainActivity extends Activity {
 
     private void showResolutionDialog() {
         final String[] labels = new String[] {
-                "2x 舒适缩放（推荐，字号清晰流畅）",
+                "2.5x 极速流畅（帧率最高，低负载推荐）",
+                "2x 舒适缩放（默认，清晰与流畅均衡）",
                 "1.5x 高清模式（更大视野）",
                 "1.25x 超清模式",
                 "1x 物理原生像素"
         };
-        final float[] scales = new float[] { 2.0f, 1.5f, 1.25f, 1.0f };
+        final float[] scales = new float[] { 2.5f, 2.0f, 1.5f, 1.25f, 1.0f };
         int checked = 0;
         for (int i = 0; i < scales.length; i++) {
             if (Math.abs(scales[i] - displayScale) < 0.05f) checked = i;

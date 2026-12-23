@@ -4,54 +4,65 @@ package dev.udroid.panel;
 
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.opengl.GLES30;
+import android.opengl.GLSurfaceView;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
 import android.view.ViewConfiguration;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.nio.IntBuffer;
+
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+
 /**
- * Full-screen Ubuntu desktop surface with dual input modes (Direct Touch Mouse + Laptop Trackpad),
- * physical mouse/stylus hover & wheel support, and crisp RichCursor overlay.
- * Inspired by iDroid's PanelView + MacTouchMouse.
+ * Hardware-accelerated OpenGL ES 3.0 desktop surface supporting:
+ * 1) Zero-copy mmap SHM dirty-rect uploads (GL_UNPACK_ROW_LENGTH) from udroid-bridge
+ * 2) Legacy RFB int[] dirty-rect uploads (for XFCE4 / X11 fallback)
+ * 3) Zero-latency 120 Hz GPU cursor sprite with hidden Android system pointer (PointerIcon.TYPE_NULL)
+ * 4) Direct Touch, Trackpad, Physical Mouse (including right-click & wheel), and Stylus input.
  */
-final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
+final class DesktopView extends GLSurfaceView {
     interface InputTarget {
         void onPointer(int x, int y, int buttonMask);
         void onSurfaceSizeChanged(int viewW, int viewH);
     }
 
     private final Object fbLock = new Object();
-    private final Object surfaceLock = new Object();
-    private Bitmap frameBitmap;
+
+    // Shared-memory zero-copy framebuffer state
+    private ByteBuffer shmBuf;
+    private int shmFbOffset;
     private int fbW = 1, fbH = 1;
-    private Bitmap cursorBitmap;
+    private int fbFormat = 0; // 0 = BGRA/BGRX (swap R/B in shader), 1 = RGBA/RGBX
+    private boolean texNeedsAlloc = true;
+    private final Rect pendingDirty = new Rect();
+
+    // Legacy RFB int[] fallback framebuffer state
+    private int[] rfbPixels;
+    private IntBuffer rfbIntBuf;
+
+    // Hardware cursor sprite state
+    private byte[] cursorBytes;
+    private int cursorW, cursorH;
     private int cursorHotX, cursorHotY;
+    private int cursorFormat = 0;
+    private boolean cursorVisible = false;
+    private boolean cursorTexDirty = false;
     private float cursorX = 120f, cursorY = 120f;
     private boolean showCursor = true;
 
+    private int viewW = 1, viewH = 1;
     private final RectF dstRect = new RectF();
-    private final Rect srcRect = new Rect();
-    private final Paint blitPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final Paint cursorFill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint cursorStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path defaultCursorPath = new Path();
-
-    private volatile boolean surfaceReady;
-    private volatile boolean frameDirty;
-    private volatile boolean renderRunning;
-    private Thread renderThread;
-    private final Object renderSignal = new Object();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final PointerIcon hiddenPointer;
     private InputTarget target;
@@ -83,7 +94,11 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
 
     DesktopView(Context context) {
         super(context);
-        getHolder().addCallback(this);
+        setEGLContextClientVersion(3);
+        setPreserveEGLContextOnPause(true);
+        setRenderer(new GlRenderer());
+        setRenderMode(RENDERMODE_WHEN_DIRTY);
+
         setFocusable(true);
         setFocusableInTouchMode(true);
         hiddenPointer = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL);
@@ -91,23 +106,43 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
 
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         longPressTimeout = ViewConfiguration.getLongPressTimeout();
+        initDefaultCursor();
+    }
 
-        cursorFill.setColor(Color.WHITE);
-        cursorFill.setStyle(Paint.Style.FILL);
-        cursorStroke.setColor(Color.BLACK);
-        cursorStroke.setStyle(Paint.Style.STROKE);
-        cursorStroke.setStrokeWidth(2.2f);
-        cursorStroke.setStrokeJoin(Paint.Join.ROUND);
-
-        // Crisp fallback arrow cursor (18px tall)
-        defaultCursorPath.moveTo(0, 0);
-        defaultCursorPath.lineTo(0, 22);
-        defaultCursorPath.lineTo(6, 17);
-        defaultCursorPath.lineTo(10, 25);
-        defaultCursorPath.lineTo(13, 23.5f);
-        defaultCursorPath.lineTo(9, 15.5f);
-        defaultCursorPath.lineTo(16, 15.5f);
-        defaultCursorPath.close();
+    /** Crisp 24x24 Adwaita-style arrow sprite used immediately until Mutter sends SPA_META_Cursor. */
+    private void initDefaultCursor() {
+        Bitmap bmp = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(bmp);
+        android.graphics.Path p = new android.graphics.Path();
+        p.moveTo(2f, 1.5f);
+        p.lineTo(2f, 18.5f);
+        p.lineTo(6.2f, 14.5f);
+        p.lineTo(9.4f, 21.5f);
+        p.lineTo(11.9f, 20.4f);
+        p.lineTo(8.7f, 13.4f);
+        p.lineTo(14.8f, 13.4f);
+        p.close();
+        android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        fill.setColor(0xFF1A1A1A);
+        fill.setStyle(android.graphics.Paint.Style.FILL);
+        android.graphics.Paint stroke = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        stroke.setColor(0xFFFFFFFF);
+        stroke.setStyle(android.graphics.Paint.Style.STROKE);
+        stroke.setStrokeWidth(1.6f);
+        stroke.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+        c.drawPath(p, stroke);
+        c.drawPath(p, fill);
+        int bytes = 24 * 24 * 4;
+        cursorBytes = new byte[bytes];
+        bmp.copyPixelsToBuffer(ByteBuffer.wrap(cursorBytes, 0, bytes));
+        bmp.recycle();
+        cursorW = 24;
+        cursorH = 24;
+        cursorHotX = 2;
+        cursorHotY = 2;
+        cursorFormat = 1; // RGBA
+        cursorVisible = true;
+        cursorTexDirty = true;
     }
 
     void setInputTarget(InputTarget t) {
@@ -122,30 +157,85 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         return trackpadMode;
     }
 
-    void updateFrame(int[] pixels, int w, int h, Rect dirtyRect) {
+    /** Zero-copy update from DirectBridgeClient's mmap shared memory. */
+    void updateShmFrame(ByteBuffer mapped, int fbOffset, int w, int h, int format,
+                        int dx, int dy, int dw, int dh) {
         synchronized (fbLock) {
-            boolean recreated = false;
-            if (frameBitmap == null || fbW != w || fbH != h) {
-                if (frameBitmap != null) frameBitmap.recycle();
-                frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            rfbPixels = null;
+            shmBuf = mapped;
+            shmFbOffset = fbOffset;
+            fbFormat = format;
+            if (fbW != w || fbH != h) {
                 fbW = w;
                 fbH = h;
                 cursorX = Math.min(cursorX, Math.max(0, w - 1));
                 cursorY = Math.min(cursorY, Math.max(0, h - 1));
-                recomputeLayoutLocked(getWidth(), getHeight());
-                recreated = true;
+                recomputeLayoutLocked(viewW, viewH);
+                texNeedsAlloc = true;
+                pendingDirty.set(0, 0, w, h);
+            } else {
+                int l = Math.max(0, Math.min(w, dx));
+                int t = Math.max(0, Math.min(h, dy));
+                int r = Math.max(l, Math.min(w, dx + dw));
+                int b = Math.max(t, Math.min(h, dy + dh));
+                if (r > l && b > t) {
+                    if (pendingDirty.isEmpty()) pendingDirty.set(l, t, r, b);
+                    else pendingDirty.union(l, t, r, b);
+                }
             }
-            if (recreated || dirtyRect == null) {
-                frameBitmap.setPixels(pixels, 0, w, 0, 0, w, h);
+        }
+        requestRender();
+    }
+
+    /** Hardware cursor bitmap update from DirectBridgeClient's mmap header. */
+    void updateShmCursor(boolean visible, int hotX, int hotY, int cw, int ch, int format,
+                         ByteBuffer mapped, int cursorOffset) {
+        synchronized (fbLock) {
+            cursorVisible = visible && cw > 0 && ch > 0;
+            cursorHotX = hotX;
+            cursorHotY = hotY;
+            cursorW = cw;
+            cursorH = ch;
+            cursorFormat = format;
+            if (cursorVisible && mapped != null) {
+                int bytes = cw * ch * 4;
+                if (cursorBytes == null || cursorBytes.length < bytes) {
+                    cursorBytes = new byte[bytes];
+                }
+                ByteBuffer dup = mapped.duplicate();
+                dup.position(cursorOffset);
+                dup.get(cursorBytes, 0, bytes);
+                cursorTexDirty = true;
+            }
+        }
+        requestRender();
+    }
+
+    /** Legacy RFB int[] frame update (XFCE4 / X11 fallback). */
+    void updateFrame(int[] pixels, int w, int h, Rect dirtyRect) {
+        synchronized (fbLock) {
+            shmBuf = null;
+            rfbPixels = pixels;
+            fbFormat = 0; // ARGB int little-endian -> bytes [B, G, R, A]
+            if (fbW != w || fbH != h || rfbIntBuf == null || rfbIntBuf.capacity() < pixels.length) {
+                fbW = w;
+                fbH = h;
+                rfbIntBuf = IntBuffer.wrap(pixels);
+                cursorX = Math.min(cursorX, Math.max(0, w - 1));
+                cursorY = Math.min(cursorY, Math.max(0, h - 1));
+                recomputeLayoutLocked(viewW, viewH);
+                texNeedsAlloc = true;
+                pendingDirty.set(0, 0, w, h);
+            } else if (dirtyRect == null) {
+                pendingDirty.set(0, 0, w, h);
             } else {
                 int l = Math.max(0, Math.min(w, dirtyRect.left));
                 int t = Math.max(0, Math.min(h, dirtyRect.top));
                 int r = Math.max(l, Math.min(w, dirtyRect.right));
                 int b = Math.max(t, Math.min(h, dirtyRect.bottom));
-                int dw = r - l;
-                int dh = b - t;
-                if (dw > 0 && dh > 0) {
-                    frameBitmap.setPixels(pixels, t * w + l, w, l, t, dw, dh);
+                if (r > l && b > t) {
+                    if (pendingDirty.isEmpty()) pendingDirty.set(l, t, r, b);
+                    else pendingDirty.union(l, t, r, b);
                 }
             }
         }
@@ -157,25 +247,40 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
             if (w > 0 && h > 0) {
                 fbW = w;
                 fbH = h;
-                if (frameBitmap != null) {
-                    frameBitmap.recycle();
-                    frameBitmap = null;
-                }
-                recomputeLayoutLocked(getWidth(), getHeight());
+                texNeedsAlloc = true;
+                pendingDirty.setEmpty();
+                recomputeLayoutLocked(viewW, viewH);
             }
         }
         requestRender();
     }
 
+    /** Legacy RFB RichCursor update. */
     void updateCursor(Bitmap bmp, int hotX, int hotY) {
         synchronized (fbLock) {
-            if (cursorBitmap != null && cursorBitmap != bmp) {
-                cursorBitmap.recycle();
+            if (bmp == null || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) {
+                cursorVisible = false;
+                cursorW = 0;
+                cursorH = 0;
+            } else {
+                int cw = bmp.getWidth();
+                int ch = bmp.getHeight();
+                int bytes = cw * ch * 4;
+                if (cursorBytes == null || cursorBytes.length < bytes) {
+                    cursorBytes = new byte[bytes];
+                }
+                ByteBuffer bb = ByteBuffer.wrap(cursorBytes, 0, bytes);
+                bmp.copyPixelsToBuffer(bb); // Bitmap ARGB_8888 writes RGBA bytes
+                cursorW = cw;
+                cursorH = ch;
+                cursorHotX = hotX;
+                cursorHotY = hotY;
+                cursorFormat = 1; // RGBA
+                cursorVisible = true;
+                cursorTexDirty = true;
             }
-            cursorBitmap = bmp;
-            cursorHotX = hotX;
-            cursorHotY = hotY;
         }
+        if (bmp != null) bmp.recycle();
         requestRender();
     }
 
@@ -183,81 +288,6 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         cursorX = Math.max(0, Math.min(fbW - 1, x));
         cursorY = Math.max(0, Math.min(fbH - 1, y));
         requestRender();
-    }
-
-    void requestRender() {
-        synchronized (renderSignal) {
-            frameDirty = true;
-            renderSignal.notifyAll();
-        }
-    }
-
-    private void startRenderLoop() {
-        if (renderRunning) return;
-        renderRunning = true;
-        renderThread = new Thread(() -> {
-            while (renderRunning) {
-                synchronized (renderSignal) {
-                    while (renderRunning && (!frameDirty || !surfaceReady)) {
-                        try { renderSignal.wait(250); } catch (InterruptedException e) { break; }
-                    }
-                    if (!renderRunning) break;
-                    frameDirty = false;
-                }
-                renderNow();
-            }
-        }, "udroid-render");
-        renderThread.start();
-    }
-
-    private void stopRenderLoop() {
-        renderRunning = false;
-        synchronized (renderSignal) {
-            renderSignal.notifyAll();
-        }
-        if (renderThread != null) {
-            renderThread.interrupt();
-            renderThread = null;
-        }
-    }
-
-    void renderNow() {
-        synchronized (surfaceLock) {
-            if (!surfaceReady) return;
-            SurfaceHolder holder = getHolder();
-            Canvas canvas = null;
-            try {
-                try {
-                    canvas = holder.lockHardwareCanvas();
-                } catch (Throwable ignored) {
-                    canvas = null;
-                }
-                if (canvas == null) canvas = holder.lockCanvas();
-                if (canvas == null) return;
-                canvas.drawColor(Color.BLACK);
-                synchronized (fbLock) {
-                    if (frameBitmap != null && !dstRect.isEmpty()) {
-                        srcRect.set(0, 0, fbW, fbH);
-                        canvas.drawBitmap(frameBitmap, srcRect, dstRect, blitPaint);
-                        if (showCursor && cursorBitmap != null) {
-                            float sx = dstRect.left + (cursorX / (float) fbW) * dstRect.width();
-                            float sy = dstRect.top + (cursorY / (float) fbH) * dstRect.height();
-                            float scale = dstRect.width() / (float) fbW;
-                            canvas.save();
-                            canvas.translate(sx - cursorHotX * scale, sy - cursorHotY * scale);
-                            canvas.scale(scale, scale);
-                            canvas.drawBitmap(cursorBitmap, 0, 0, blitPaint);
-                            canvas.restore();
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                if (canvas != null) {
-                    try { holder.unlockCanvasAndPost(canvas); } catch (Throwable ignored) {}
-                }
-            }
-        }
     }
 
     private void recomputeLayoutLocked(int vw, int vh) {
@@ -271,35 +301,6 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         float left = (vw - dw) * 0.5f;
         float top = (vh - dh) * 0.5f;
         dstRect.set(left, top, left + dw, top + dh);
-    }
-
-    @Override
-    public void surfaceCreated(SurfaceHolder holder) {
-        surfaceReady = true;
-        synchronized (fbLock) {
-            recomputeLayoutLocked(getWidth(), getHeight());
-        }
-        startRenderLoop();
-        requestRender();
-    }
-
-    @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        synchronized (fbLock) {
-            recomputeLayoutLocked(width, height);
-        }
-        requestRender();
-        if (target != null) {
-            target.onSurfaceSizeChanged(width, height);
-        }
-    }
-
-    @Override
-    public void surfaceDestroyed(SurfaceHolder holder) {
-        synchronized (surfaceLock) {
-            surfaceReady = false;
-        }
-        stopRenderLoop();
     }
 
     private boolean mapToFb(float vx, float vy, float[] out) {
@@ -320,7 +321,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         if (target != null) {
             target.onPointer(Math.round(cursorX), Math.round(cursorY), mask);
         }
-        if (cursorBitmap != null) requestRender();
+        if (cursorVisible) requestRender();
     }
 
     private void sendClickAtCursor(int buttonBit) {
@@ -351,7 +352,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public PointerIcon onResolvePointerIcon(MotionEvent event, int pointerIndex) {
-        // Hide Android's system pointer over the Linux desktop so only Ubuntu's native cursor is shown (no double cursor)
+        // Hide Android's system pointer over the Linux desktop so only Ubuntu's native cursor is shown
         return hiddenPointer;
     }
 
@@ -384,9 +385,9 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
             float h = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
             int vSteps = Math.min(6, Math.max(1, Math.round(Math.abs(v))));
             if (v > 0.05f) {
-                for (int i = 0; i < vSteps; i++) sendWheelStep(8); // up
+                for (int i = 0; i < vSteps; i++) sendWheelStep(8);
             } else if (v < -0.05f) {
-                for (int i = 0; i < vSteps; i++) sendWheelStep(16); // down
+                for (int i = 0; i < vSteps; i++) sendWheelStep(16);
             }
             if (h > 0.05f) sendWheelStep(64);
             else if (h < -0.05f) sendWheelStep(32);
@@ -480,7 +481,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                     if (Math.hypot(px - downX, py - downY) > touchSlop) {
                         main.removeCallbacks(longPressRunnable);
                         dragging = true;
-                        emitPointer(1); // press left button at origin
+                        emitPointer(1);
                     }
                 }
                 if (dragging && mapToFb(px, py, pt)) {
@@ -494,7 +495,7 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                 if (twoFingerMode && e.getPointerCount() <= 2) {
                     if (!twoFingerMoved) {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                        sendClickAtCursor(4); // 2-finger tap = right click
+                        sendClickAtCursor(4);
                         twoFingerMoved = true;
                     }
                 }
@@ -571,7 +572,6 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
                 if (Math.hypot(px - downX, py - downY) > touchSlop) {
                     dragging = true;
                 }
-                // Adaptive trackpad speed
                 float speed = Math.hypot(dx, dy) > 12f ? 1.55f : 1.05f;
                 cursorX = Math.max(0f, Math.min(fbW - 1, cursorX + dx * speed));
                 cursorY = Math.max(0f, Math.min(fbH - 1, cursorY + dy * speed));
@@ -608,20 +608,302 @@ final class DesktopView extends SurfaceView implements SurfaceHolder.Callback {
         scrollAccumY += dy;
         scrollAccumX += dx;
         while (scrollAccumY >= stepPx) {
-            sendWheelStep(8); // scroll up (natural scroll)
+            sendWheelStep(8);
             scrollAccumY -= stepPx;
         }
         while (scrollAccumY <= -stepPx) {
-            sendWheelStep(16); // scroll down
+            sendWheelStep(16);
             scrollAccumY += stepPx;
         }
         while (scrollAccumX >= stepPx) {
-            sendWheelStep(32); // scroll left
+            sendWheelStep(32);
             scrollAccumX -= stepPx;
         }
         while (scrollAccumX <= -stepPx) {
-            sendWheelStep(64); // scroll right
+            sendWheelStep(64);
             scrollAccumX += stepPx;
+        }
+    }
+
+    /** Zero-copy OpenGL ES 3.0 renderer (Mali/Adreno GPU dirty-rect upload + 120 Hz cursor sprite). */
+    private final class GlRenderer implements Renderer {
+        private static final String VS =
+                "#version 300 es\n"
+                        + "layout(location=0) in vec2 aPos;\n"
+                        + "layout(location=1) in vec2 aUv;\n"
+                        + "out vec2 vUv;\n"
+                        + "void main() {\n"
+                        + "  vUv = aUv;\n"
+                        + "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+                        + "}\n";
+
+        private static final String FS =
+                "#version 300 es\n"
+                        + "precision mediump float;\n"
+                        + "uniform sampler2D uTex;\n"
+                        + "uniform float uSwapRB;\n"
+                        + "uniform float uForceOpaque;\n"
+                        + "in vec2 vUv;\n"
+                        + "out vec4 fragColor;\n"
+                        + "void main() {\n"
+                        + "  vec4 t = texture(uTex, vUv);\n"
+                        + "  vec3 rgb = (uSwapRB > 0.5) ? t.bgr : t.rgb;\n"
+                        + "  float a = (uForceOpaque > 0.5) ? 1.0 : t.a;\n"
+                        + "  fragColor = vec4(rgb, a);\n"
+                        + "}\n";
+
+        private int program;
+        private int uTex, uSwapRB, uForceOpaque;
+        private int desktopTex, cursorTex;
+        private int allocW, allocH;
+        private final FloatBuffer quadBuf;
+        private final float[] quadData = new float[16];
+        private final Rect dirtyCopy = new Rect();
+        private ByteBuffer cursorUploadBuf;
+
+        GlRenderer() {
+            quadBuf = ByteBuffer.allocateDirect(16 * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer();
+        }
+
+        @Override
+        public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+            GLES30.glClearColor(0f, 0f, 0f, 1f);
+            GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+            GLES30.glDisable(GLES30.GL_CULL_FACE);
+
+            program = buildProgram(VS, FS);
+            uTex = GLES30.glGetUniformLocation(program, "uTex");
+            uSwapRB = GLES30.glGetUniformLocation(program, "uSwapRB");
+            uForceOpaque = GLES30.glGetUniformLocation(program, "uForceOpaque");
+
+            int[] tex = new int[2];
+            GLES30.glGenTextures(2, tex, 0);
+            desktopTex = tex[0];
+            cursorTex = tex[1];
+            configureTexture(desktopTex);
+            configureTexture(cursorTex);
+
+            synchronized (fbLock) {
+                allocW = 0;
+                allocH = 0;
+                texNeedsAlloc = true;
+                if (fbW > 1 && fbH > 1) {
+                    pendingDirty.set(0, 0, fbW, fbH);
+                }
+                if (cursorVisible && cursorW > 0 && cursorH > 0) {
+                    cursorTexDirty = true;
+                }
+            }
+        }
+
+        @Override
+        public void onSurfaceChanged(GL10 gl, int width, int height) {
+            GLES30.glViewport(0, 0, width, height);
+            synchronized (fbLock) {
+                viewW = Math.max(1, width);
+                viewH = Math.max(1, height);
+                recomputeLayoutLocked(viewW, viewH);
+            }
+            if (target != null) {
+                main.post(() -> {
+                    if (target != null) target.onSurfaceSizeChanged(width, height);
+                });
+            }
+        }
+
+        @Override
+        public void onDrawFrame(GL10 gl) {
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
+
+            ByteBuffer mapped;
+            int fbOff;
+            int[] rfbArr;
+            IntBuffer rfbBuf;
+            int w, h, fmt;
+            boolean needAlloc;
+            float dl, dt, dr, db;
+            int vw, vh;
+            boolean cVis, cDirty;
+            int cw, ch, cHotX, cHotY, cFmt;
+            byte[] cBytesCopy = null;
+            float cx, cy;
+
+            synchronized (fbLock) {
+                mapped = shmBuf;
+                fbOff = shmFbOffset;
+                rfbArr = rfbPixels;
+                rfbBuf = rfbIntBuf;
+                w = fbW;
+                h = fbH;
+                fmt = fbFormat;
+                needAlloc = texNeedsAlloc || allocW != w || allocH != h;
+                texNeedsAlloc = false;
+                dirtyCopy.set(pendingDirty);
+                pendingDirty.setEmpty();
+                dl = dstRect.left;
+                dt = dstRect.top;
+                dr = dstRect.right;
+                db = dstRect.bottom;
+                vw = viewW;
+                vh = viewH;
+
+                cVis = showCursor && cursorVisible && cursorW > 0 && cursorH > 0;
+                cw = cursorW;
+                ch = cursorH;
+                cHotX = cursorHotX;
+                cHotY = cursorHotY;
+                cFmt = cursorFormat;
+                cx = cursorX;
+                cy = cursorY;
+                boolean canDraw = (w > 1 && h > 1 && dr > dl && db > dt);
+                cDirty = canDraw && cursorTexDirty && cursorBytes != null && cursorW > 0 && cursorH > 0;
+                if (cDirty) {
+                    int n = cw * ch * 4;
+                    cBytesCopy = new byte[n];
+                    System.arraycopy(cursorBytes, 0, cBytesCopy, 0, n);
+                    cursorTexDirty = false;
+                }
+            }
+
+            if (w <= 1 || h <= 1 || dr <= dl || db <= dt) return;
+
+            GLES30.glUseProgram(program);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, desktopTex);
+            GLES30.glUniform1i(uTex, 0);
+
+            if (needAlloc) {
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4);
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0,
+                        GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null);
+                allocW = w;
+                allocH = h;
+                dirtyCopy.set(0, 0, w, h);
+            }
+
+            if (!dirtyCopy.isEmpty()) {
+                int ux = dirtyCopy.left;
+                int uy = dirtyCopy.top;
+                int uw = dirtyCopy.width();
+                int uh = dirtyCopy.height();
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4);
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, w);
+                if (mapped != null) {
+                    int pos = fbOff + (uy * w + ux) * 4;
+                    if (pos >= 0 && pos + ((uh - 1) * w + uw) * 4 <= mapped.capacity()) {
+                        ByteBuffer slice = mapped.duplicate();
+                        slice.position(pos);
+                        GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, ux, uy, uw, uh,
+                                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, slice);
+                    }
+                } else if (rfbArr != null && rfbBuf != null) {
+                    int pos = uy * w + ux;
+                    if (pos >= 0 && pos + (uh - 1) * w + uw <= rfbArr.length) {
+                        rfbBuf.position(pos);
+                        GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, ux, uy, uw, uh,
+                                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rfbBuf);
+                    }
+                }
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
+            }
+
+            // Draw desktop quad
+            GLES30.glDisable(GLES30.GL_BLEND);
+            GLES30.glUniform1f(uSwapRB, fmt == 0 ? 1.0f : 0.0f);
+            GLES30.glUniform1f(uForceOpaque, 1.0f);
+            drawQuad(dl, dt, dr, db, vw, vh);
+
+            // Upload cursor bitmap if changed
+            if (cDirty && cBytesCopy != null) {
+                int n = cw * ch * 4;
+                if (cursorUploadBuf == null || cursorUploadBuf.capacity() < n) {
+                    cursorUploadBuf = ByteBuffer.allocateDirect(Math.max(n, 64 * 64 * 4));
+                }
+                cursorUploadBuf.clear();
+                cursorUploadBuf.put(cBytesCopy, 0, n);
+                cursorUploadBuf.flip();
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, cursorTex);
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4);
+                GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, cw, ch, 0,
+                        GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, cursorUploadBuf);
+            }
+
+            // Draw 120 Hz zero-latency GPU cursor sprite on top (with anti-giant-cursor cap)
+            if (cVis) {
+                float scale = (dr - dl) / (float) w;
+                // Cap abnormally large drag/HiDPI cursor textures so grabbing a window never turns giant
+                float maxCursorDim = 48f;
+                float cursorScale = scale;
+                float maxSide = Math.max(cw, ch);
+                if (maxSide > maxCursorDim) {
+                    cursorScale = scale * (maxCursorDim / maxSide);
+                }
+                float cl = dl + cx * scale - cHotX * cursorScale;
+                float ct = dt + cy * scale - cHotY * cursorScale;
+                float cr = cl + cw * cursorScale;
+                float cb = ct + ch * cursorScale;
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, cursorTex);
+                GLES30.glEnable(GLES30.GL_BLEND);
+                GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA);
+                GLES30.glUniform1f(uSwapRB, cFmt == 0 ? 1.0f : 0.0f);
+                GLES30.glUniform1f(uForceOpaque, 0.0f);
+                drawQuad(cl, ct, cr, cb, vw, vh);
+                GLES30.glDisable(GLES30.GL_BLEND);
+            }
+        }
+
+        private void drawQuad(float left, float top, float right, float bottom, int vw, int vh) {
+            float x0 = (left / vw) * 2f - 1f;
+            float x1 = (right / vw) * 2f - 1f;
+            float y0 = 1f - (top / vh) * 2f;
+            float y1 = 1f - (bottom / vh) * 2f;
+
+            // Triangle strip: TL, BL, TR, BR
+            quadData[0] = x0; quadData[1] = y0; quadData[2] = 0f; quadData[3] = 0f;
+            quadData[4] = x0; quadData[5] = y1; quadData[6] = 0f; quadData[7] = 1f;
+            quadData[8] = x1; quadData[9] = y0; quadData[10] = 1f; quadData[11] = 0f;
+            quadData[12] = x1; quadData[13] = y1; quadData[14] = 1f; quadData[15] = 1f;
+            quadBuf.clear();
+            quadBuf.put(quadData);
+            quadBuf.position(0);
+
+            GLES30.glEnableVertexAttribArray(0);
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, quadBuf);
+            quadBuf.position(2);
+            GLES30.glEnableVertexAttribArray(1);
+            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, quadBuf);
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+        }
+
+        private void configureTexture(int texId) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId);
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
+        }
+
+        private int buildProgram(String vsSrc, String fsSrc) {
+            int vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSrc);
+            int fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSrc);
+            int p = GLES30.glCreateProgram();
+            GLES30.glAttachShader(p, vs);
+            GLES30.glAttachShader(p, fs);
+            GLES30.glLinkProgram(p);
+            GLES30.glDeleteShader(vs);
+            GLES30.glDeleteShader(fs);
+            return p;
+        }
+
+        private int compileShader(int type, String src) {
+            int s = GLES30.glCreateShader(type);
+            GLES30.glShaderSource(s, src);
+            GLES30.glCompileShader(s);
+            return s;
         }
     }
 }
