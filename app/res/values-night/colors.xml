@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material Design 3 Dark tonal palette -->
+    <color name="md_surface">#FF141218</color>
+    <color name="md_surface_container_low">#FF1D1B20</color>
+    <color name="md_surface_container">#FF211F26</color>
+    <color name="md_surface_container_high">#FF2B2930</color>
+    <color name="md_on_surface">#FFE6E0E9</color>
+    <color name="md_on_surface_variant">#FFCAC4D0</color>
+    <color name="md_outline">#FF938F99</color>
+    <color name="md_outline_variant">#FF49454F</color>
+
+    <color name="md_primary">#FFFFB599</color>
+    <color name="md_on_primary">#FF5C1900</color>
+    <color name="md_primary_container">#FF802908</color>
+    <color name="md_on_primary_container">#FFFFDBCE</color>
+    <color name="md_secondary_container">#FF4A4458</color>
+    <color name="md_on_secondary_container">#FFE8DEF8</color>
+
+    <color name="md_ok">#FF6EE7A0</color>
+    <color name="md_ok_container">#FF163826</color>
+    <color name="md_warn">#FFFFCA63</color>
+    <color name="md_error">#FFFFB4AB</color>
+</resources>

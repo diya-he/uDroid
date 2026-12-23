@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.udroid.panel;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.lang.ref.WeakReference;
+
+/**
+ * Full-screen Linux desktop panel modeled on iDroid's MainActivity.
+ */
+public final class MainActivity extends Activity {
+    static final String EXTRA_DISTRO_ID = "distro_id";
+    private static WeakReference<MainActivity> visibleRef;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private ImmersiveMode immersive;
+    private DesktopView desktopView;
+    private DesktopControls controls;
+    private LinearLayout bootOverlay;
+    private TextView bootTitle;
+    private TextView bootLogLine;
+
+    private RfbClient rfb;
+    private AudioBridge audio;
+    private SharedPreferences prefs;
+
+    private DistroCatalog.Distro distro;
+    private float displayScale = 2.0f;
+    private boolean firstFrameShown;
+    private int lastViewW, lastViewH;
+
+    static void finishIfVisible() {
+        MainActivity a = visibleRef == null ? null : visibleRef.get();
+        if (a != null) {
+            a.runOnUiThread(() -> {
+                if (!a.isFinishing() && !a.isDestroyed()) a.finish();
+            });
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        visibleRef = new WeakReference<>(this);
+        prefs = getSharedPreferences(UbuntuRuntime.PREFS, MODE_PRIVATE);
+        displayScale = prefs.getFloat(UbuntuRuntime.PREF_SCALE, 2.0f);
+
+        String requested = getIntent().getStringExtra(EXTRA_DISTRO_ID);
+        if (requested == null) requested = UbuntuRuntime.activeDistroId();
+        distro = DistroCatalog.byId(requested);
+
+        if (!UbuntuRuntime.isInstalled(this, distro.id)) {
+            startActivity(new Intent(this, HomeActivity.class));
+            finish();
+            return;
+        }
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        desktopView = new DesktopView(this);
+        desktopView.setTrackpadMode(prefs.getBoolean(UbuntuRuntime.PREF_TRACKPAD, false));
+        desktopView.setInputTarget(new DesktopView.InputTarget() {
+            @Override
+            public void onPointer(int x, int y, int buttonMask) {
+                RfbClient c = rfb;
+                if (c != null) c.sendPointer(x, y, buttonMask);
+            }
+
+            @Override
+            public void onSurfaceSizeChanged(int viewW, int viewH) {
+                lastViewW = viewW;
+                lastViewH = viewH;
+                applyDynamicResolution(viewW, viewH);
+            }
+        });
+        root.addView(desktopView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        controls = new DesktopControls(this, new DesktopControls.Host() {
+            @Override
+            public void onKeySym(int keySym, boolean down) {
+                RfbClient c = rfb;
+                if (c != null) c.sendKey(keySym, down);
+            }
+
+            @Override
+            public void onCommitText(String text) {
+                sendCommittedText(text);
+            }
+
+            @Override
+            public void onToggleTrackpad() {
+                boolean next = !desktopView.isTrackpadMode();
+                desktopView.setTrackpadMode(next);
+                prefs.edit().putBoolean(UbuntuRuntime.PREF_TRACKPAD, next).apply();
+                Toast.makeText(MainActivity.this, next ? "已切换：笔记本触控板模式" : "已切换：直触鼠标模式",
+                        Toast.LENGTH_SHORT).show();
+            }
+
+            @Override
+            public boolean isTrackpadMode() {
+                return desktopView.isTrackpadMode();
+            }
+
+            @Override
+            public void onPasteClipboard() {
+                pasteAndroidClipboardToGuest();
+            }
+
+            @Override
+            public void onPickResolution() {
+                showResolutionDialog();
+            }
+
+            @Override
+            public void onToggleAudio() {
+                if (audio != null) audio.setMuted(!audio.isMuted());
+            }
+
+            @Override
+            public boolean isAudioMuted() {
+                return audio != null && audio.isMuted();
+            }
+
+            @Override
+            public void onOpenTerminal() {
+                UbuntuRuntime.openTerminalAsync(MainActivity.this, distro.id);
+            }
+
+            @Override
+            public void onOpenMenu() {
+                showMenuDialog();
+            }
+        });
+        root.addView(controls, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        bootOverlay = new LinearLayout(this);
+        bootOverlay.setOrientation(LinearLayout.VERTICAL);
+        bootOverlay.setGravity(Gravity.CENTER);
+        bootOverlay.setBackgroundColor(0xFF141218);
+        bootOverlay.setPadding(dp(32), dp(32), dp(32), dp(32));
+
+        TextView brand = new TextView(this);
+        brand.setText(distro.name);
+        brand.setTextColor(distro.brandColor);
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        brand.setGravity(Gravity.CENTER);
+        bootOverlay.addView(brand);
+
+        bootTitle = new TextView(this);
+        bootTitle.setText("正在启动 " + distro.desktopLabel + "...");
+        bootTitle.setTextColor(0xFFE6E0E9);
+        bootTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        bootTitle.setPadding(0, dp(12), 0, dp(18));
+        bootTitle.setGravity(Gravity.CENTER);
+        bootOverlay.addView(bootTitle);
+
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminate(true);
+        bootOverlay.addView(spinner, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+        bootLogLine = new TextView(this);
+        bootLogLine.setTextColor(0xFF938F99);
+        bootLogLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        bootLogLine.setTypeface(Typeface.MONOSPACE);
+        bootLogLine.setPadding(0, dp(20), 0, 0);
+        bootLogLine.setGravity(Gravity.CENTER);
+        bootOverlay.addView(bootLogLine);
+
+        root.addView(bootOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+        immersive = ImmersiveMode.attach(this, root, false);
+
+        bootDesktop();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (immersive != null) immersive.apply();
+    }
+
+    @Override
+    protected void onPause() {
+        if (immersive != null) immersive.cancel();
+        super.onPause();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && immersive != null) immersive.apply();
+    }
+
+    @Override
+    protected void onDestroy() {
+        UbuntuRuntime.setLogSink(null);
+        if (rfb != null) { rfb.stop(); rfb = null; }
+        if (audio != null) { audio.stop(); audio = null; }
+        super.onDestroy();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (controls != null && controls.handlePhysicalKey(event)) return true;
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void bootDesktop() {
+        firstFrameShown = false;
+        bootOverlay.setVisibility(View.VISIBLE);
+        bootOverlay.setAlpha(1f);
+
+        UbuntuRuntime.setLogSink(line -> main.post(() -> {
+            if (bootLogLine != null) bootLogLine.setText(line);
+        }));
+
+        BackgroundService.start(this, distro.name);
+
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int initW = Math.max(800, Math.round(dm.widthPixels / displayScale) & ~1);
+        int initH = Math.max(600, Math.round(dm.heightPixels / displayScale) & ~1);
+        int dpi = displayScale >= 1.8f ? 112 : (displayScale >= 1.3f ? 132 : 168);
+
+        new Thread(() -> {
+            boolean started = UbuntuRuntime.startDesktop(this, distro.id, initW, initH, dpi);
+            if (!started) {
+                main.post(() -> bootTitle.setText("启动失败，请从顶部控制栏查看日志"));
+                return;
+            }
+            main.post(() -> bootTitle.setText("正在连接 " + distro.name + " 图形桌面..."));
+            startClients();
+        }, "udroid-boot").start();
+    }
+
+    private void startClients() {
+        if (rfb != null) rfb.stop();
+        rfb = new RfbClient("127.0.0.1", UbuntuRuntime.VNC_PORT, new RfbClient.Listener() {
+            @Override
+            public void onConnected(int width, int height, String name) {
+                main.post(() -> {
+                    bootTitle.setText("已连接 " + name + " (" + width + "×" + height + ")");
+                    if (lastViewW > 0 && lastViewH > 0) applyDynamicResolution(lastViewW, lastViewH);
+                });
+            }
+
+            @Override
+            public void onFrameUpdated(int[] pixels, int fbWidth, int fbHeight, Rect dirty) {
+                desktopView.updateFrame(pixels, fbWidth, fbHeight);
+                if (!firstFrameShown) {
+                    firstFrameShown = true;
+                    main.post(() -> bootOverlay.animate()
+                            .alpha(0f).setDuration(260)
+                            .withEndAction(() -> bootOverlay.setVisibility(View.GONE))
+                            .start());
+                }
+            }
+
+            @Override
+            public void onDesktopResized(int width, int height) {
+                desktopView.onDesktopResized(width, height);
+            }
+
+            @Override
+            public void onCursorUpdated(Bitmap cursor, int hotX, int hotY) {
+                desktopView.updateCursor(cursor, hotX, hotY);
+            }
+
+            @Override
+            public void onCursorMoved(int x, int y) {
+                desktopView.moveCursorFromServer(x, y);
+            }
+
+            @Override
+            public void onClipboardText(String text) {
+                main.post(() -> {
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null && text != null && !text.isEmpty()) {
+                        cm.setPrimaryClip(ClipData.newPlainText(distro.name, text));
+                    }
+                });
+            }
+
+            @Override
+            public void onDisconnected(String reason) {
+                main.post(() -> {
+                    bootTitle.setText("正在重新连接桌面 (" + reason + ")...");
+                    if (!UbuntuRuntime.isDesktopRunning()) {
+                        firstFrameShown = false;
+                        bootOverlay.setVisibility(View.VISIBLE);
+                        bootOverlay.setAlpha(1f);
+                    }
+                });
+            }
+        });
+        rfb.start();
+
+        if (audio != null) audio.stop();
+        audio = new AudioBridge(UbuntuRuntime.AUDIO_PORT);
+        audio.start();
+    }
+
+    private void applyDynamicResolution(int viewW, int viewH) {
+        if (viewW <= 0 || viewH <= 0 || rfb == null) return;
+        int targetW = Math.max(640, Math.round(viewW / displayScale) & ~1);
+        int targetH = Math.max(480, Math.round(viewH / displayScale) & ~1);
+        rfb.requestResize(targetW, targetH);
+    }
+
+    private void sendCommittedText(String text) {
+        RfbClient c = rfb;
+        if (c == null || text == null || text.isEmpty()) return;
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            int sym = X11KeyMap.unicodeToKeySym(cp);
+            if (sym != 0) {
+                c.sendKey(sym, true);
+                c.sendKey(sym, false);
+            }
+        }
+    }
+
+    private void pasteAndroidClipboardToGuest() {
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        if (cm == null || !cm.hasPrimaryClip()) {
+            Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        ClipData clip = cm.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) return;
+        CharSequence cs = clip.getItemAt(0).coerceToText(this);
+        if (cs == null || cs.length() == 0) return;
+        String txt = cs.toString();
+        RfbClient c = rfb;
+        if (c == null) return;
+        c.sendClipboard(txt);
+        UbuntuRuntime.syncClipboardToX11Async(this, distro.id, txt);
+        if (txt.length() <= 120 && !txt.contains("\n") && !txt.contains("\r")) {
+            sendCommittedText(txt);
+            Toast.makeText(this, "已输入并同步到剪贴板", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "已同步到剪贴板（可 Ctrl+V 或右键粘贴）", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showResolutionDialog() {
+        final String[] labels = new String[] {
+                "2x 舒适缩放（推荐，字号清晰流畅）",
+                "1.5x 高清模式（更大视野）",
+                "1.25x 超清模式",
+                "1x 物理原生像素"
+        };
+        final float[] scales = new float[] { 2.0f, 1.5f, 1.25f, 1.0f };
+        int checked = 0;
+        for (int i = 0; i < scales.length; i++) {
+            if (Math.abs(scales[i] - displayScale) < 0.05f) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择桌面显示缩放")
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    displayScale = scales[which];
+                    prefs.edit().putFloat(UbuntuRuntime.PREF_SCALE, displayScale).apply();
+                    if (lastViewW > 0 && lastViewH > 0) applyDynamicResolution(lastViewW, lastViewH);
+                    d.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showMenuDialog() {
+        boolean rewrite = prefs.getBoolean(UbuntuRuntime.PREF_REWRITE, true);
+        String de = UbuntuRuntime.preferredDesktop(this, distro.id);
+        boolean canSwitchDe = UbuntuRuntime.hasGnome(this, distro.id) && UbuntuRuntime.hasXfce(this, distro.id);
+
+        java.util.List<String> items = new java.util.ArrayList<>();
+        items.add("返回发行版管理主页（保持后台运行）");
+        items.add("查看运行日志与诊断");
+        items.add("重启当前桌面");
+        if (canSwitchDe) {
+            items.add("切换桌面环境（当前：" + ("gnome".equals(de) ? "GNOME" : "XFCE4") + "）");
+        }
+        items.add("切换加速模式（当前：" + (rewrite ? "svc 重写加速" : "纯 SIGSYS 兼容") + "）");
+        items.add("完全关闭 Linux 桌面");
+
+        new AlertDialog.Builder(this)
+                .setTitle("uDroid · " + distro.name)
+                .setItems(items.toArray(new String[0]), (d, which) -> {
+                    String picked = items.get(which);
+                    if (picked.startsWith("返回")) {
+                        startActivity(new Intent(this, HomeActivity.class));
+                        finish();
+                    } else if (picked.startsWith("查看")) {
+                        showLogsDialog();
+                    } else if (picked.startsWith("重启")) {
+                        UbuntuRuntime.stopAll();
+                        bootDesktop();
+                    } else if (picked.startsWith("切换桌面")) {
+                        String nextDe = "gnome".equals(de) ? "xfce" : "gnome";
+                        UbuntuRuntime.setPreferredDesktop(this, distro.id, nextDe);
+                        UbuntuRuntime.stopAll();
+                        bootDesktop();
+                    } else if (picked.startsWith("切换加速")) {
+                        prefs.edit().putBoolean(UbuntuRuntime.PREF_REWRITE, !rewrite).apply();
+                        Toast.makeText(this, "已切换，重启桌面后生效", Toast.LENGTH_SHORT).show();
+                    } else if (picked.startsWith("完全关闭")) {
+                        UbuntuRuntime.stopAll();
+                        BackgroundService.stop();
+                        startActivity(new Intent(this, HomeActivity.class));
+                        finish();
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void showLogsDialog() {
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setText(UbuntuRuntime.recentLogs());
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+        tv.setTextIsSelectable(true);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle(distro.name + " 运行日志")
+                .setView(sv)
+                .setPositiveButton("确定", null)
+                .show();
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+}

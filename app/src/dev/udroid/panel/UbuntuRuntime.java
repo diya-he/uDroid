@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package dev.udroid.panel;
+
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Multi-distro rootless ARM64 Linux runtime backed by chroot-ng (libchrootng.so):
+ * seccomp RET_TRAP -> SIGSYS + optional AoT svc rewriting (-R), zero ptrace, zero root, zero AVF.
+ */
+final class UbuntuRuntime {
+    static final int VNC_PORT = 15901;
+    static final int AUDIO_PORT = 14714;
+    static final String PREFS = "udroid_prefs";
+    static final String PREF_REWRITE = "use_svc_rewrite";
+    static final String PREF_SCALE = "display_scale";
+    static final String PREF_TRACKPAD = "trackpad_mode";
+    static final String PREF_MIRROR = "mirror_id";
+    static final String PREF_DESKTOP_PREFIX = "desktop_env_";
+
+    interface LogSink {
+        void onLogLine(String line);
+    }
+
+    private static final Object LOCK = new Object();
+    private static Process sessionProcess;
+    private static volatile String activeDistroId;
+    private static final ArrayDeque<String> LOG_RING = new ArrayDeque<>(300);
+    private static volatile LogSink activeLogSink;
+
+    private UbuntuRuntime() {}
+
+    static File distrosRoot(Context c) {
+        migrateLegacyIfNeeded(c);
+        File d = new File(c.getFilesDir(), "distros");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static synchronized void migrateLegacyIfNeeded(Context c) {
+        File legacy = new File(c.getFilesDir(), "ubuntu");
+        if (legacy.exists() && new File(legacy, "rootfs").exists()) {
+            File targetParent = new File(c.getFilesDir(), "distros");
+            if (!targetParent.exists()) targetParent.mkdirs();
+            File target = new File(targetParent, "ubuntu-24.04");
+            if (!target.exists()) {
+                legacy.renameTo(target);
+            }
+        }
+    }
+
+    static File distroDir(Context c, String distroId) {
+        return new File(distrosRoot(c), distroId);
+    }
+
+    static File rootfsDir(Context c, String distroId) {
+        return new File(distroDir(c, distroId), "rootfs");
+    }
+
+    static File tmpDir(Context c, String distroId) {
+        File d = new File(distroDir(c, distroId), "tmp");
+        if (!d.exists()) d.mkdirs();
+        try {
+            Os.chmod(d.getPath(), 0700);
+        } catch (ErrnoException ignored) {
+        }
+        return d;
+    }
+
+    static File sharedDir(Context c) {
+        File d = new File(c.getFilesDir(), "shared");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    static File installedMarker(Context c, String distroId) {
+        return new File(distroDir(c, distroId), ".udroid_installed");
+    }
+
+    static boolean isInstalled(Context c, String distroId) {
+        File root = rootfsDir(c, distroId);
+        if (!installedMarker(c, distroId).exists()) return false;
+        boolean hasShell = new File(root, "bin/bash").exists() || new File(root, "bin/sh").exists();
+        boolean hasVnc = new File(root, "usr/bin/Xtigervnc").exists()
+                || new File(root, "usr/bin/Xvnc").exists();
+        return hasShell && hasVnc;
+    }
+
+    static String activeDistroId() {
+        return isDesktopRunning() ? activeDistroId : null;
+    }
+
+    static String preferredDesktop(Context c, String distroId) {
+        DistroCatalog.Distro d = DistroCatalog.byId(distroId);
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(PREF_DESKTOP_PREFIX + distroId, d.defaultDesktop);
+    }
+
+    static void setPreferredDesktop(Context c, String distroId, String de) {
+        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(PREF_DESKTOP_PREFIX + distroId, de).apply();
+    }
+
+    static boolean hasGnome(Context c, String distroId) {
+        return new File(rootfsDir(c, distroId), "usr/bin/gnome-shell").exists();
+    }
+
+    static boolean hasXfce(Context c, String distroId) {
+        return new File(rootfsDir(c, distroId), "usr/bin/startxfce4").exists();
+    }
+
+    static long estimateInstalledBytes(Context c, String distroId) {
+        File root = distroDir(c, distroId);
+        if (!root.exists()) return 0L;
+        return dirSizeBounded(root, 0);
+    }
+
+    private static long dirSizeBounded(File f, int depth) {
+        if (depth > 16 || f == null) return 0L;
+        try {
+            if (!f.getCanonicalPath().equals(f.getAbsolutePath())) {
+                // Skip symlinks to avoid double-counting or loops
+                if (f.isDirectory()) return 0L;
+            }
+        } catch (IOException e) {
+            return 0L;
+        }
+        if (f.isFile()) return f.length();
+        File[] children = f.listFiles();
+        if (children == null) return 0L;
+        long sum = 0L;
+        for (File ch : children) sum += dirSizeBounded(ch, depth + 1);
+        return sum;
+    }
+
+    static void deleteDistro(Context c, String distroId) {
+        if (distroId.equals(activeDistroId)) {
+            stopAll();
+        }
+        deleteRecursive(distroDir(c, distroId));
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        try {
+            // Do not follow symlinks
+            android.system.StructStat st = Os.lstat(f.getPath());
+            if ((st.st_mode & 0170000) == 0040000) { // S_IFDIR
+                File[] children = f.listFiles();
+                if (children != null) {
+                    for (File ch : children) deleteRecursive(ch);
+                }
+            }
+            Os.remove(f.getPath());
+        } catch (Throwable ignored) {
+            f.delete();
+        }
+    }
+
+    static String binaryPath(Context c) {
+        return c.getApplicationInfo().nativeLibraryDir + "/libchrootng.so";
+    }
+
+    static void setLogSink(LogSink sink) {
+        activeLogSink = sink;
+    }
+
+    static void appendLog(String line) {
+        Log.i(UdroidApp.TAG, line);
+        synchronized (LOG_RING) {
+            if (LOG_RING.size() >= 300) LOG_RING.removeFirst();
+            LOG_RING.addLast(line);
+        }
+        LogSink sink = activeLogSink;
+        if (sink != null) sink.onLogLine(line);
+    }
+
+    static String recentLogs() {
+        StringBuilder sb = new StringBuilder();
+        synchronized (LOG_RING) {
+            for (String s : LOG_RING) sb.append(s).append('\n');
+        }
+        return sb.toString();
+    }
+
+    static String probe(Context c) {
+        try {
+            File tmp = new File(c.getFilesDir(), "probe_tmp");
+            if (!tmp.exists()) tmp.mkdirs();
+            try { Os.chmod(tmp.getPath(), 0700); } catch (ErrnoException ignored) {}
+            ProcessBuilder pb = new ProcessBuilder(binaryPath(c), "--probe", tmp.getPath());
+            pb.environment().put("TMPDIR", tmp.getPath());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            StringBuilder out = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) out.append(line).append('\n');
+            }
+            p.waitFor();
+            return out.toString();
+        } catch (Throwable e) {
+            return "Probe failed: " + e.getMessage();
+        }
+    }
+
+    static boolean isDesktopRunning() {
+        synchronized (LOCK) {
+            return sessionProcess != null && sessionProcess.isAlive();
+        }
+    }
+
+    static void writeResolvConf(Context c, String distroId) {
+        File etc = new File(rootfsDir(c, distroId), "etc");
+        if (!etc.exists()) etc.mkdirs();
+        File resolv = new File(etc, "resolv.conf");
+        StringBuilder sb = new StringBuilder();
+        try {
+            ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                LinkProperties lp = active != null ? cm.getLinkProperties(active) : null;
+                if (lp != null) {
+                    for (InetAddress dns : lp.getDnsServers()) {
+                        String host = dns.getHostAddress();
+                        if (host != null && !host.isEmpty()) {
+                            int pct = host.indexOf('%');
+                            if (pct > 0) host = host.substring(0, pct);
+                            sb.append("nameserver ").append(host).append('\n');
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append("nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n");
+        writeFileQuiet(resolv, sb.toString(), 0644);
+    }
+
+    static void installSessionScript(Context c, String distroId) {
+        DistroCatalog.Distro d = DistroCatalog.byId(distroId);
+        File bin = new File(rootfsDir(c, distroId), "usr/local/bin");
+        if (!bin.exists()) bin.mkdirs();
+        String shellBang = new File(rootfsDir(c, distroId), "bin/bash").exists() ? "#!/bin/bash" : "#!/bin/sh";
+
+        // Clean standalone GNOME inner session script (run inside dbus-run-session — zero nested quoting!)
+        File gnomeScript = new File(bin, "udroid-gnome-session");
+        String gnomeBody = shellBang + "\n"
+                + "printf '%s' \"$DBUS_SESSION_BUS_ADDRESS\" > /tmp/.udroid_dbus_addr\n"
+                + "if [ ! -f /root/.udroid_gnome_init ]; then\n"
+                + "  gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface gtk-theme 'Yaru-dark' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface icon-theme 'Yaru' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface document-font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.interface monospace-font-name 'Ubuntu Mono 12' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.shell disable-user-extensions false 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.shell enabled-extensions \"['ubuntu-dock@ubuntu.com', 'ding@rastersoft.com', 'ubuntu-appindicators@ubuntu.com']\" 2>/dev/null || true\n"
+                + "  gsettings set org.gnome.shell favorite-apps \"['org.gnome.Nautilus.desktop', 'org.gnome.Terminal.desktop', 'org.kde.falkon.desktop', 'org.gnome.TextEditor.desktop', 'gnome-control-center.desktop', 'org.gnome.SystemMonitor.desktop']\" 2>/dev/null || true\n"
+                + "  WALL=$(ls /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*resolute*.png /usr/share/backgrounds/*noble*.png /usr/share/backgrounds/*.png /usr/share/backgrounds/*.jpg 2>/dev/null | head -n 1)\n"
+                + "  if [ -n \"$WALL\" ]; then\n"
+                + "    gsettings set org.gnome.desktop.background picture-uri \"file://$WALL\" 2>/dev/null || true\n"
+                + "    gsettings set org.gnome.desktop.background picture-uri-dark \"file://$WALL\" 2>/dev/null || true\n"
+                + "  fi\n"
+                + "  touch /root/.udroid_gnome_init\n"
+                + "fi\n"
+                + "for gsd in /usr/libexec/gsd-xsettings /usr/libexec/gsd-keyboard /usr/libexec/gsd-media-keys /usr/libexec/gsd-sound /usr/libexec/gsd-datetime /usr/libexec/gsd-housekeeping; do\n"
+                + "  [ -x \"$gsd\" ] && \"$gsd\" >/dev/null 2>&1 &\n"
+                + "done\n"
+                + "[ -x /usr/libexec/xdg-desktop-portal ] && /usr/libexec/xdg-desktop-portal >/dev/null 2>&1 &\n"
+                + "[ -x /usr/libexec/xdg-desktop-portal-gtk ] && /usr/libexec/xdg-desktop-portal-gtk >/dev/null 2>&1 &\n"
+                + "if [ \"$UDROID_GNOME_BACKEND\" = \"wayland\" ]; then\n"
+                + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
+                + "    exec gnome-shell --nested --wayland \"$UDROID_SHELL_MODE\"\n"
+                + "  else\n"
+                + "    exec gnome-shell --nested --wayland\n"
+                + "  fi\n"
+                + "else\n"
+                + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
+                + "    exec gnome-shell --x11 \"$UDROID_SHELL_MODE\"\n"
+                + "  else\n"
+                + "    exec gnome-shell --x11\n"
+                + "  fi\n"
+                + "fi\n";
+        writeFileQuiet(gnomeScript, gnomeBody, 0755);
+
+        File script = new File(bin, "udroid-session");
+        String body = shellBang + "\n"
+                + "export HOME=/root\n"
+                + "export USER=root\n"
+                + "export LOGNAME=root\n"
+                + "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+                + "export LANG=zh_CN.UTF-8\n"
+                + "export LC_ALL=zh_CN.UTF-8\n"
+                + "export DISPLAY=:1\n"
+                + "export XDG_RUNTIME_DIR=/tmp/runtime-root\n"
+                + "export XDG_CONFIG_HOME=/root/.config\n"
+                + "export XDG_CACHE_HOME=/root/.cache\n"
+                + "export XDG_DATA_HOME=/root/.local/share\n"
+                + "export LIBGL_ALWAYS_SOFTWARE=1\n"
+                + "export GALLIUM_DRIVER=llvmpipe\n"
+                + "export LP_NUM_THREADS=6\n"
+                + "export GSK_RENDERER=cairo\n"
+                + "export GDK_BACKEND=x11\n"
+                + "export QT_QPA_PLATFORM=xcb\n"
+                + "export MOZ_DISABLE_CONTENT_SANDBOX=1\n"
+                + "export NO_AT_BRIDGE=1\n"
+                + "mkdir -p /tmp/.X11-unix /tmp/runtime-root /run/dbus /var/run/dbus /root/.config /root/Desktop /root/AndroidShared\n"
+                + "chmod 1777 /tmp /tmp/.X11-unix 2>/dev/null || true\n"
+                + "chmod 700 /tmp/runtime-root 2>/dev/null || true\n"
+                + "rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 /run/dbus/pid /tmp/.udroid_dbus_addr 2>/dev/null || true\n"
+                + "\n"
+                + "W=${UDROID_WIDTH:-1480}\n"
+                + "H=${UDROID_HEIGHT:-924}\n"
+                + "DPI=${UDROID_DPI:-120}\n"
+                + "VNC_PORT=${UDROID_VNC_PORT:-" + VNC_PORT + "}\n"
+                + "AUDIO_PORT=${UDROID_AUDIO_PORT:-" + AUDIO_PORT + "}\n"
+                + "DE=${UDROID_DESKTOP:-" + d.defaultDesktop + "}\n"
+                + "VNCBIN=$(command -v Xtigervnc || command -v Xvnc)\n"
+                + "\n"
+                + "echo \"[uDroid] Starting ${VNCBIN} ${W}x${H} @ ${DPI}dpi on 127.0.0.1:${VNC_PORT} (DE=${DE})\"\n"
+                + "\"$VNCBIN\" :1 -localhost yes -rfbport \"${VNC_PORT}\" -SecurityTypes None \\\n"
+                + "  -geometry \"${W}x${H}\" -depth 24 -dpi \"${DPI}\" -AlwaysShared \\\n"
+                + "  -AcceptSetDesktopSize=1 -ZlibLevel 1 +extension GLX +extension RANDR +extension RENDER \\\n"
+                + "  -desktop \"" + d.name + " (uDroid)\" &\n"
+                + "VNC_PID=$!\n"
+                + "\n"
+                + "i=0\n"
+                + "while [ \"$i\" -lt 60 ]; do\n"
+                + "  [ -S /tmp/.X11-unix/X1 ] && break\n"
+                + "  sleep 0.1\n"
+                + "  i=$((i + 1))\n"
+                + "done\n"
+                + "\n"
+                + "if ! kill -0 \"$VNC_PID\" 2>/dev/null; then\n"
+                + "  echo '[uDroid] ERROR: Xtigervnc exited prematurely'\n"
+                + "  exit 1\n"
+                + "fi\n"
+                + "\n"
+                + "xset -dpms s off s noblank 2>/dev/null || true\n"
+                + "xsetroot -solid '#2C001E' 2>/dev/null || true\n"
+                + "\n"
+                + "if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then\n"
+                + "  dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true\n"
+                + "  dbus-daemon --system --nofork --nopidfile >/tmp/sysdbus.log 2>&1 &\n"
+                + "  sleep 0.2\n"
+                + "fi\n"
+                + "\n"
+                + "if command -v pulseaudio >/dev/null 2>&1; then\n"
+                + "  pulseaudio --kill 2>/dev/null || true\n"
+                + "  pulseaudio --start --exit-idle-time=-1 --disallow-exit --log-target=stderr 2>/dev/null || true\n"
+                + "  sleep 0.3\n"
+                + "  pactl load-module module-null-sink sink_name=udroid_sink sink_properties=device.description=uDroid_Speaker 2>/dev/null || true\n"
+                + "  pactl set-default-sink udroid_sink 2>/dev/null || true\n"
+                + "  pactl load-module module-simple-protocol-tcp rate=48000 format=s16le channels=2 source=udroid_sink.monitor record=true port=\"${AUDIO_PORT}\" listen=127.0.0.1 2>/dev/null || true\n"
+                + "fi\n"
+                + "\n"
+                + "if [ \"$DE\" = \"gnome\" ] && command -v gnome-shell >/dev/null 2>&1; then\n"
+                + "  echo '[uDroid] Launching Full GNOME Desktop...'\n"
+                + "  if [ -d /usr/share/ubuntu ]; then\n"
+                + "    export XDG_CURRENT_DESKTOP=ubuntu:GNOME\n"
+                + "    export DESKTOP_SESSION=ubuntu\n"
+                + "    export GNOME_SHELL_SESSION_MODE=ubuntu\n"
+                + "    export XDG_DATA_DIRS=/usr/share/ubuntu:/usr/local/share:/usr/share\n"
+                + "    export XDG_CONFIG_DIRS=/etc/xdg/xdg-ubuntu:/etc/xdg\n"
+                + "    export UDROID_SHELL_MODE=--mode=ubuntu\n"
+                + "  else\n"
+                + "    export XDG_CURRENT_DESKTOP=GNOME\n"
+                + "    export DESKTOP_SESSION=gnome\n"
+                + "    export UDROID_SHELL_MODE=\n"
+                + "  fi\n"
+                + "  if gnome-shell --help 2>&1 | grep -q -- '--x11'; then\n"
+                + "    echo '[uDroid] GNOME backend: native X11 + Mesa llvmpipe'\n"
+                + "    export XDG_SESSION_TYPE=x11\n"
+                + "    export CLUTTER_BACKEND=x11\n"
+                + "    export UDROID_GNOME_BACKEND=x11\n"
+                + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
+                + "    DE_PID=$!\n"
+                + "  else\n"
+                + "    echo '[uDroid] GNOME Wayland-only detected: hosting via nested Weston kiosk + XWayland'\n"
+                + "    export XDG_SESSION_TYPE=wayland\n"
+                + "    export GDK_BACKEND=wayland,x11\n"
+                + "    export UDROID_GNOME_BACKEND=wayland\n"
+                + "    export MUTTER_DEBUG_DUMMY_MODE_SPECS=\"${W}x${H}\"\n"
+                + "    weston --backend=x11-backend.so --shell=kiosk-shell.so --width=\"${W}\" --height=\"${H}\" --socket=wayland-host >/tmp/weston.log 2>&1 &\n"
+                + "    WESTON_PID=$!\n"
+                + "    for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n"
+                + "      [ -S \"$XDG_RUNTIME_DIR/wayland-host\" ] && break\n"
+                + "      sleep 0.15\n"
+                + "    done\n"
+                + "    export WAYLAND_DISPLAY=wayland-host\n"
+                + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
+                + "    DE_PID=$!\n"
+                + "  fi\n"
+                + "elif command -v startxfce4 >/dev/null 2>&1; then\n"
+                + "  echo '[uDroid] Launching XFCE4 Desktop Session...'\n"
+                + "  dbus-run-session -- startxfce4 &\n"
+                + "  DE_PID=$!\n"
+                + "else\n"
+                + "  echo '[uDroid] ERROR: No desktop environment binary found'\n"
+                + "  exit 1\n"
+                + "fi\n"
+                + "\n"
+                + "wait \"$VNC_PID\"\n"
+                + "kill \"$DE_PID\" \"$WESTON_PID\" 2>/dev/null || true\n";
+        writeFileQuiet(script, body, 0755);
+    }
+
+    static boolean startDesktop(Context c, String distroId, int width, int height, int dpi) {
+        synchronized (LOCK) {
+            if (sessionProcess != null && sessionProcess.isAlive()) {
+                if (distroId.equals(activeDistroId)) return true;
+                stopAll();
+            }
+            if (!isInstalled(c, distroId)) return false;
+
+            writeResolvConf(c, distroId);
+            installSessionScript(c, distroId);
+
+            boolean rewrite = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getBoolean(PREF_REWRITE, true);
+            String desktop = preferredDesktop(c, distroId);
+            File tmp = tmpDir(c, distroId);
+            File root = rootfsDir(c, distroId);
+            File shared = sharedDir(c);
+            String shell = new File(root, "bin/bash").exists() ? "/bin/bash" : "/bin/sh";
+
+            List<String> cmd = new ArrayList<>();
+            cmd.add(binaryPath(c));
+            cmd.add("-u");
+            cmd.add("-l");
+            if (rewrite) cmd.add("-R");
+            cmd.add("--shared-proc");
+            cmd.add("-w");
+            cmd.add("/root");
+            cmd.add("-b");
+            cmd.add(shared.getPath() + ":/root/AndroidShared");
+            cmd.add("-E"); cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            cmd.add("-E"); cmd.add("HOME=/root");
+            cmd.add("-E"); cmd.add("USER=root");
+            cmd.add("-E"); cmd.add("TERM=xterm-256color");
+            cmd.add("-E"); cmd.add("LANG=zh_CN.UTF-8");
+            cmd.add("-E"); cmd.add("UDROID_WIDTH=" + width);
+            cmd.add("-E"); cmd.add("UDROID_HEIGHT=" + height);
+            cmd.add("-E"); cmd.add("UDROID_DPI=" + dpi);
+            cmd.add("-E"); cmd.add("UDROID_VNC_PORT=" + VNC_PORT);
+            cmd.add("-E"); cmd.add("UDROID_AUDIO_PORT=" + AUDIO_PORT);
+            cmd.add("-E"); cmd.add("UDROID_DESKTOP=" + desktop);
+            cmd.add(root.getPath());
+            cmd.add(shell);
+            cmd.add("/usr/local/bin/udroid-session");
+
+            appendLog("[uDroid] Booting " + distroId + " (" + desktop + ", "
+                    + (rewrite ? "svc-rewrite + SIGSYS" : "SIGSYS") + ")");
+            try {
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.environment().put("TMPDIR", tmp.getPath());
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                sessionProcess = p;
+                activeDistroId = distroId;
+                Thread reader = new Thread(() -> {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                        String line;
+                        while ((line = br.readLine()) != null) appendLog(line);
+                    } catch (IOException ignored) {
+                    } finally {
+                        appendLog("[uDroid] Session exited (" + distroId + ")");
+                    }
+                }, "udroid-session-log");
+                reader.setDaemon(true);
+                reader.start();
+                return true;
+            } catch (IOException e) {
+                appendLog("[uDroid] Failed to start session: " + e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    static int runInRootfs(Context c, String distroId, String command, boolean rewrite, LogSink log) throws IOException {
+        File tmp = tmpDir(c, distroId);
+        File root = rootfsDir(c, distroId);
+        String shell = new File(root, "bin/bash").exists() ? "/bin/bash" : "/bin/sh";
+        List<String> cmd = new ArrayList<>();
+        cmd.add(binaryPath(c));
+        cmd.add("-u");
+        cmd.add("-l");
+        if (rewrite) cmd.add("-R");
+        cmd.add("--shared-proc");
+        cmd.add("-w");
+        cmd.add("/root");
+        cmd.add("-E"); cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        cmd.add("-E"); cmd.add("HOME=/root");
+        cmd.add("-E"); cmd.add("USER=root");
+        cmd.add("-E"); cmd.add("DEBIAN_FRONTEND=noninteractive");
+        cmd.add("-E"); cmd.add("DISPLAY=:1");
+        cmd.add("-E"); cmd.add("LANG=C.UTF-8");
+        cmd.add(root.getPath());
+        cmd.add(shell);
+        cmd.add("-c");
+        cmd.add(command);
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.environment().put("TMPDIR", tmp.getPath());
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                appendLog(line);
+                if (log != null) log.onLogLine(line);
+            }
+        }
+        try {
+            return p.waitFor();
+        } catch (InterruptedException e) {
+            p.destroyForcibly();
+            Thread.currentThread().interrupt();
+            return -1;
+        }
+    }
+
+    static void syncClipboardToX11Async(Context c, String distroId, String text) {
+        if (text == null || text.isEmpty() || distroId == null) return;
+        new Thread(() -> {
+            try {
+                File clip = new File(rootfsDir(c, distroId), "tmp/.udroid_clip");
+                writeFileQuiet(clip, text, 0600);
+                runInRootfs(c, distroId,
+                        "if command -v xclip >/dev/null 2>&1; then "
+                                + "DISPLAY=:1 xclip -selection clipboard -i /tmp/.udroid_clip >/dev/null 2>&1 & "
+                                + "DISPLAY=:1 xclip -selection primary -i /tmp/.udroid_clip >/dev/null 2>&1 & "
+                                + "fi",
+                        true, null);
+            } catch (IOException ignored) {
+            }
+        }, "udroid-clip").start();
+    }
+
+    static void openTerminalAsync(Context c, String distroId) {
+        if (distroId == null) return;
+        new Thread(() -> {
+            try {
+                runInRootfs(c, distroId,
+                        "if [ -f /tmp/.udroid_dbus_addr ]; then export DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/.udroid_dbus_addr); fi; "
+                                + "for t in gnome-terminal kgx xfce4-terminal xterm; do "
+                                + "if command -v $t >/dev/null 2>&1; then "
+                                + "DISPLAY=:1 LANG=zh_CN.UTF-8 nohup $t >/dev/null 2>&1 & break; fi; done",
+                        true, null);
+            } catch (IOException e) {
+                appendLog("[uDroid] Failed to launch terminal: " + e.getMessage());
+            }
+        }, "udroid-term").start();
+    }
+
+    static void stopAll() {
+        synchronized (LOCK) {
+            if (sessionProcess != null) {
+                sessionProcess.destroy();
+                try { sessionProcess.destroyForcibly(); } catch (Throwable ignored) {}
+                sessionProcess = null;
+            }
+            activeDistroId = null;
+            killGuestProcesses();
+        }
+    }
+
+    private static void killGuestProcesses() {
+        int myPid = android.os.Process.myPid();
+        File[] entries = new File("/proc").listFiles();
+        if (entries == null) return;
+        for (File f : entries) {
+            String name = f.getName();
+            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
+            int pid;
+            try { pid = Integer.parseInt(name); } catch (NumberFormatException e) { continue; }
+            if (pid == myPid) continue;
+            try {
+                byte[] b = readSmallFile(new File(f, "cmdline"));
+                if (b == null || b.length == 0) continue;
+                String s = new String(b, StandardCharsets.UTF_8);
+                if (s.contains("libchrootng.so") || s.contains("Xtigervnc") || s.contains("Xvnc")
+                        || s.contains("gnome-shell") || s.contains("weston") || s.contains("gsd-")
+                        || s.contains("xfce4") || s.contains("pulseaudio") || s.contains("dbus-daemon")) {
+                    android.os.Process.killProcess(pid);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static byte[] readSmallFile(File f) {
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[512];
+            int n = fis.read(buf);
+            if (n <= 0) return null;
+            byte[] out = new byte[n];
+            System.arraycopy(buf, 0, out, 0, n);
+            return out;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    static void writeFileQuiet(File f, String content, int mode) {
+        try {
+            File p = f.getParentFile();
+            if (p != null && !p.exists()) p.mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            Os.chmod(f.getPath(), mode);
+        } catch (Throwable e) {
+            Log.w(UdroidApp.TAG, "writeFileQuiet failed: " + f, e);
+        }
+    }
+}

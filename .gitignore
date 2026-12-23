@@ -1,0 +1,8 @@
+# Local build artifacts, caches, and signing keys
+build/
+cache/
+refs/
+*.keystore
+*.jks
+.DS_Store
+Thumbs.db
