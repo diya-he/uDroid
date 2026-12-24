@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.InputType;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -25,11 +26,12 @@ import android.widget.TextView;
 /**
  * Notch-style pull-down desktop control bar modeled directly on iDroid's MacControls.
  * Gives one-tap access to Trackpad/Touch toggle, soft IME keyboard (with CJK text support),
- * sticky modifier keys (Ctrl/Alt/Super/Shift), Esc/Tab/Arrows, resolution presets, audio,
+ * sticky Ctrl/Alt/Super and momentary Shift, Esc/Tab/Arrows, resolution presets, audio,
  * terminal launcher, and power/diagnostics menu.
  */
 final class DesktopControls extends FrameLayout {
     interface Host {
+        boolean onKeyCode(int code, boolean down, boolean canceled);
         void onKeySym(int keySym, boolean down);
         void onCommitText(String text);
         void onToggleTrackpad();
@@ -52,6 +54,10 @@ final class DesktopControls extends FrameLayout {
     private final TextView keyboardChip;
     private final TextView audioChip;
     private final SparseArray<TextView> latched = new SparseArray<>();
+    // Remember what was actually sent, even if modifiers change before key-up.
+    private final SparseIntArray heldCodes = new SparseIntArray();
+    private final SparseIntArray heldSyms = new SparseIntArray();
+    private final TextView shiftChip;
     private boolean barOpen;
     private boolean keyboardOpen;
 
@@ -180,7 +186,9 @@ final class DesktopControls extends FrameLayout {
         bar.addView(modifierChip("Ctrl", X11KeyMap.XK_CONTROL_L));
         bar.addView(modifierChip("Alt", X11KeyMap.XK_ALT_L));
         bar.addView(modifierChip("Super", X11KeyMap.XK_SUPER_L));
-        bar.addView(modifierChip("Shift", X11KeyMap.XK_SHIFT_L));
+        shiftChip = momentaryShift();
+        bar.addView(shiftChip);
+        bar.addView(chip("Caps", v -> tapPhysicalKey(KeyEvent.KEYCODE_CAPS_LOCK)));
         bar.addView(chip("←", v -> tapKey(X11KeyMap.XK_LEFT)));
         bar.addView(chip("↑", v -> tapKey(X11KeyMap.XK_UP)));
         bar.addView(chip("↓", v -> tapKey(X11KeyMap.XK_DOWN)));
@@ -236,17 +244,86 @@ final class DesktopControls extends FrameLayout {
     }
 
     boolean handlePhysicalKey(KeyEvent event) {
-        int keySym = X11KeyMap.fromKeyEvent(event);
-        if (keySym == 0) return false;
+        int key = event.getKeyCode();
         int action = event.getAction();
-        if (action == KeyEvent.ACTION_DOWN) {
-            host.onKeySym(keySym, true);
-            return true;
-        } else if (action == KeyEvent.ACTION_UP) {
-            host.onKeySym(keySym, false);
+        if (action == KeyEvent.ACTION_UP) {
+            return releaseKey(key, event.isCanceled());
+        }
+        if (action != KeyEvent.ACTION_DOWN) return false;
+        if (heldCodes.get(key) != 0) return true; // Mutter owns auto-repeat.
+        if (heldSyms.get(key) != 0) return true;
+        int code = EvdevKeyMap.fromAndroid(key);
+        boolean softText = (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                && event.isPrintingKey() && !hasShift() && (event.isShiftPressed() || event.isCapsLockOn());
+        if (code != 0 && !softText && host.onKeyCode(code, true, false)) {
+            heldCodes.put(key, code);
             return true;
         }
-        return false;
+        int sym = X11KeyMap.fromKeyEvent(event);
+        if (sym == 0) return false;
+        heldSyms.put(key, sym);
+        host.onKeySym(sym, true);
+        return true;
+    }
+
+    private boolean hasShift() {
+        return heldCodes.get(KeyEvent.KEYCODE_SHIFT_LEFT) != 0
+                || heldCodes.get(KeyEvent.KEYCODE_SHIFT_RIGHT) != 0;
+    }
+
+    private boolean releaseKey(int key, boolean canceled) {
+        int code = heldCodes.get(key);
+        if (code != 0) {
+            heldCodes.delete(key);
+            host.onKeyCode(code, false, canceled);
+            return true;
+        }
+        int sym = heldSyms.get(key);
+        if (sym == 0) return false;
+        heldSyms.delete(key);
+        host.onKeySym(sym, false);
+        return true;
+    }
+
+    void releasePressedKeys() {
+        while (heldCodes.size() != 0) releaseKey(heldCodes.keyAt(0), true);
+        while (heldSyms.size() != 0) releaseKey(heldSyms.keyAt(0), true);
+        releaseAllLatched();
+        shiftChip.setPressed(false);
+        setChipHighlighted(shiftChip, false);
+    }
+
+    private void tapPhysicalKey(int key) {
+        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        if (heldCodes.get(key) != 0 || heldSyms.get(key) != 0) return;
+        handlePhysicalKey(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+        releaseKey(key, false);
+        releaseAllLatched();
+    }
+
+    private TextView momentaryShift() {
+        int key = KeyEvent.KEYCODE_SHIFT_LEFT;
+        TextView tv = chip("Shift", v -> tapPhysicalKey(key));
+        tv.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (heldCodes.get(key) != 0 || heldSyms.get(key) != 0) return true;
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    handlePhysicalKey(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+                    tv.setPressed(true);
+                    setChipHighlighted(tv, true);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (!tv.isPressed()) return true;
+                    tv.setPressed(false);
+                    releaseKey(key, event.getActionMasked() == MotionEvent.ACTION_CANCEL);
+                    setChipHighlighted(tv, false);
+                    break;
+            }
+            return true;
+        });
+        return tv;
     }
 
     private void tapKey(int keySym) {

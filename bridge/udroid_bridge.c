@@ -31,6 +31,8 @@
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 
+#include "udroid_keyboard.h"
+
 #define UDROID_MAGIC      0x55444642u /* "UDFB" */
 #define UDROID_VERSION    1u
 #define SHM_HEADER_SIZE   65536u
@@ -47,6 +49,7 @@
 #define C2S_POINTER_AXIS  3
 #define C2S_KEY_SYM       4
 #define C2S_RESIZE        5
+#define C2S_KEY_CODE      6  /* evdev code, pressed, canceled */
 
 typedef struct {
     uint32_t magic;
@@ -126,6 +129,9 @@ typedef struct {
     int listen_fd;
     pthread_mutex_t client_lock;
     int client_fd;
+    size_t rxlen;
+    UdroidKeyboard keyboard;
+    GSettings *input_sources;
 
     /* GLib / D-Bus */
     GMainLoop *main_loop;
@@ -180,8 +186,8 @@ static void notify_client(const S2CPacket *pkt) {
     int fd = g_state.client_fd;
     if (fd >= 0) {
         if (!write_all(fd, pkt, sizeof(*pkt))) {
-            close(fd);
-            g_state.client_fd = -1;
+            /* Let the GLib reader release held keys and close its own fd. */
+            shutdown(fd, SHUT_RDWR);
         }
     }
     pthread_mutex_unlock(&g_state.client_lock);
@@ -665,9 +671,42 @@ static void on_dbus_input_done(GObject *src, GAsyncResult *res, gpointer user_da
     }
 }
 
+static void send_keycode(int code, bool down) {
+    g_dbus_connection_call(
+        g_state.bus, "org.gnome.Mutter.RemoteDesktop", g_state.rd_path,
+        "org.gnome.Mutter.RemoteDesktop.Session", "NotifyKeyboardKeycode",
+        g_variant_new("(ub)", (guint32)code, down),
+        NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_dbus_input_done, (gpointer)"Keycode");
+}
+
+/* In Intelligent Pinyin the native Shift release preserves uncommitted
+ * spelling and switches in-place, without a GNOME engine change. Only
+ * request a GNOME switch to get back from the standalone US layout. */
+static bool standalone_us_layout(void) {
+    if (!g_state.input_sources) return false;
+    GVariant *mru = g_settings_get_value(g_state.input_sources, "mru-sources");
+    bool us = false;
+    if (g_variant_n_children(mru) > 0) {
+        const char *kind, *name;
+        g_variant_get_child(mru, 0, "(&s&s)", &kind, &name);
+        us = strcmp(kind, "xkb") == 0 && strcmp(name, "us") == 0;
+    }
+    g_variant_unref(mru);
+    return us;
+}
+
 static void dispatch_c2s(const C2SPacket *pkt) {
     if (!g_state.bus || !g_state.rd_path) return;
+    if (pkt->type == C2S_POINTER_BTN || pkt->type == C2S_KEY_SYM)
+        keyboard_other_input(&g_state.keyboard, pkt->b != 0);
+    if (pkt->type == C2S_POINTER_AXIS)
+        g_state.keyboard.shift_tap = 0;
     switch (pkt->type) {
+        case C2S_KEY_CODE:
+            if (pkt->b && (pkt->a == KEY_LEFTSHIFT || pkt->a == KEY_RIGHTSHIFT))
+                g_state.keyboard.switch_sources = standalone_us_layout();
+            keyboard_event(&g_state.keyboard, pkt->a, pkt->b != 0, pkt->c != 0, send_keycode);
+            break;
         case C2S_POINTER_ABS: {
             if (!g_state.stream_path) return;
             double x = (double)pkt->a / 16.0;
@@ -741,24 +780,22 @@ static void dispatch_c2s(const C2SPacket *pkt) {
 static gboolean on_client_readable(GIOChannel *src, GIOCondition cond, gpointer data) {
     (void)data;
     int fd = g_io_channel_unix_get_fd(src);
-    if (cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) {
-        pthread_mutex_lock(&g_state.client_lock);
-        if (g_state.client_fd == fd) g_state.client_fd = -1;
-        pthread_mutex_unlock(&g_state.client_lock);
+    if (fd != g_state.client_fd) {
         close(fd);
         return G_SOURCE_REMOVE;
     }
-
     static uint8_t rxbuf[sizeof(C2SPacket) * 64];
-    static size_t rxlen = 0;
-    ssize_t n = recv(fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen, MSG_DONTWAIT);
-    if (n <= 0) {
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+    size_t rxlen = g_state.rxlen;
+    ssize_t n = 0;
+    if (!(cond & (G_IO_HUP | G_IO_ERR | G_IO_NVAL))) {
+        n = recv(fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen, MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
             return G_SOURCE_CONTINUE;
-        }
-        rxlen = 0;
+    }
+    if (n <= 0) {
+        keyboard_reset(&g_state.keyboard, send_keycode);
         pthread_mutex_lock(&g_state.client_lock);
-        if (g_state.client_fd == fd) g_state.client_fd = -1;
+        g_state.client_fd = -1;
         pthread_mutex_unlock(&g_state.client_lock);
         close(fd);
         return G_SOURCE_REMOVE;
@@ -775,6 +812,7 @@ static gboolean on_client_readable(GIOChannel *src, GIOCondition cond, gpointer 
         memmove(rxbuf, rxbuf + consumed, rxlen - consumed);
         rxlen -= consumed;
     }
+    g_state.rxlen = rxlen;
     return G_SOURCE_CONTINUE;
 }
 
@@ -785,8 +823,10 @@ static gboolean on_server_accept(GIOChannel *src, GIOCondition cond, gpointer da
     int one = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
+    keyboard_reset(&g_state.keyboard, send_keycode);
+    g_state.rxlen = 0;
     pthread_mutex_lock(&g_state.client_lock);
-    if (g_state.client_fd >= 0) close(g_state.client_fd);
+    if (g_state.client_fd >= 0) shutdown(g_state.client_fd, SHUT_RDWR);
     g_state.client_fd = cfd;
     pthread_mutex_unlock(&g_state.client_lock);
 
@@ -1010,6 +1050,11 @@ static bool setup_mutter_session(void) {
     }
     g_variant_unref(start_res);
 
+    /* Mutter creates the virtual keyboard on the first press. Attach it
+     * before any editor waits for focus, using an unbound modifier pair. */
+    send_keycode(KEY_LEFTCTRL, true);
+    send_keycode(KEY_LEFTCTRL, false);
+
     fetch_mapping_id();
     fprintf(stderr, "[uDroidBridge] Mutter headless RemoteDesktop+ScreenCast started!\n");
     return true;
@@ -1022,6 +1067,9 @@ int main(int argc, char **argv) {
     g_state.shm_fd = -1;
     g_state.listen_fd = -1;
     g_state.client_fd = -1;
+    const char *toggle = getenv("UDROID_SHIFT_TOGGLE");
+    if (toggle && strcmp(toggle, "1") == 0)
+        g_state.input_sources = g_settings_new("org.gnome.desktop.input-sources");
     g_state.port = 15902;
     g_state.target_w = 1480;
     g_state.target_h = 924;

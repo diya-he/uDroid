@@ -1,6 +1,6 @@
 # uDroid
 
-English · [简体中文](README.zh-CN.md) · [Download the ARM64 APK](https://github.com/diya-he/uDroid/releases/tag/v0.4.0)
+English · [简体中文](README.zh-CN.md) · [Download the ARM64 APK](https://github.com/diya-he/uDroid/releases/download/v0.4.1/uDroid-v0.4.1-arm64.apk)
 
 Run **Ubuntu 26.04 LTS** with GNOME Shell and Ubuntu Dock on an ARM64 Android device. uDroid runs the Ubuntu user space on the Android kernel without root, a virtual machine or CPU emulation. This release offers Ubuntu 26.04 only.
 
@@ -10,7 +10,7 @@ Run **Ubuntu 26.04 LTS** with GNOME Shell and Ubuntu Dock on an ARM64 Android de
 
 ## Install or upgrade
 
-1. Install [uDroid v0.4.0](https://github.com/diya-he/uDroid/releases/tag/v0.4.0). The APK requires ARM64 Android 8.0 or later. GPU forwarding requires Android 10 or later and a compatible driver.
+1. Install [uDroid v0.4.1](https://github.com/diya-he/uDroid/releases/tag/v0.4.1). The APK requires ARM64 Android 8.0 or later. GPU forwarding requires Android 10 or later and a compatible driver.
 2. For a new desktop, choose a download mirror and tap **一键安装 · GNOME 50**. Keep the device online while uDroid downloads Ubuntu Base, checks its SHA-256 and installs the desktop. Chromium and VS Code are optional downloads.
 3. Tap **启动桌面** to start Ubuntu. The Android controls use Chinese labels. The Ubuntu session starts with a Chinese locale and includes English language support.
 
@@ -24,6 +24,8 @@ Tap or pull down from the **top centre** of the desktop to open the control bar.
 | --- | --- |
 | Make text sharper or larger | **分辨率**. On a 2960 × 1848 tablet, 1.5× gives 1972 × 1232, 1.75× gives 1690 × 1056 and 2× gives 1480 × 924. The app remembers your choice. |
 | Scroll and right-click | Slide two fingers to scroll. Tap with two fingers to right-click. Switch between direct touch and trackpad mode in the bar. |
+| Switch between Chinese and English (v0.4.1) | With the default Intelligent Pinyin input method, tap either **Shift** key or the **Shift** button on the control bar. The language changes on release. |
+| Type uppercase letters (v0.4.1) | Press **Caps Lock** or tap **Caps** on the bar to toggle uppercase. With Caps Lock off, hold **Shift** while typing one or more letters. Release it to continue in the same input mode. |
 | See CPU, GPU and frame rate | **性能** toggles the live overlay. The System Monitor icon in Ubuntu Dock opens the per-core graphs and process list. |
 | Change window animations | **菜单 → 切换 GNOME 窗口动画**. This also works if a previous version switched animations off. |
 | Leave programs running | **菜单 → 返回主页** preserves the session. Tap **回到桌面** to resume. |

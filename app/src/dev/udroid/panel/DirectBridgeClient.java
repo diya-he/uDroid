@@ -40,6 +40,7 @@ final class DirectBridgeClient {
     private static final int C2S_POINTER_AXIS = 3;
     private static final int C2S_KEY_SYM = 4;
     private static final int C2S_RESIZE = 5;
+    private static final int C2S_KEY_CODE = 6;
 
     // Linux input-event-codes.h mouse buttons
     private static final int BTN_LEFT = 272;
@@ -209,6 +210,11 @@ final class DirectBridgeClient {
     void sendKey(int keySym, boolean down) {
         if (!connected || keySym == 0) return;
         enqueueTx(() -> writePacket(C2S_KEY_SYM, keySym, down ? 1 : 0, 0, 0, 0));
+    }
+
+    void sendKeyCode(int code, boolean down, boolean canceled) {
+        if (!connected) return;
+        enqueueTx(() -> writePacket(C2S_KEY_CODE, code, down ? 1 : 0, canceled ? 1 : 0, 0, 0));
     }
 
     private void enqueueTx(Runnable r) {

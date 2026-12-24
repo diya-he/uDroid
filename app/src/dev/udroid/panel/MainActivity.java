@@ -138,6 +138,14 @@ public final class MainActivity extends Activity {
 
         controls = new DesktopControls(this, new DesktopControls.Host() {
             @Override
+            public boolean onKeyCode(int code, boolean down, boolean canceled) {
+                DirectBridgeClient b = bridge;
+                if (b == null) return false;
+                b.sendKeyCode(code, down, canceled);
+                return true;
+            }
+
+            @Override
             public void onKeySym(int keySym, boolean down) {
                 DirectBridgeClient b = bridge;
                 if (b != null) {
@@ -267,6 +275,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (controls != null) controls.releasePressedKeys();
         if (performance != null) performance.active(false);
         if (desktopView != null) desktopView.onPause();
         if (immersive != null) immersive.cancel();
@@ -276,6 +285,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && controls != null) controls.releasePressedKeys();
         if (hasFocus && immersive != null) immersive.apply();
     }
 
@@ -287,6 +297,7 @@ public final class MainActivity extends Activity {
     }
 
     private void disconnectClients() {
+        if (controls != null) controls.releasePressedKeys();
         UbuntuRuntime.setLogSink(null);
         if (performance != null) performance.active(false);
         if (bridge != null) { bridge.stop(); bridge = null; }
@@ -370,6 +381,7 @@ public final class MainActivity extends Activity {
                 @Override
                 public void onDisconnected(String reason) {
                     main.post(() -> {
+                        controls.releasePressedKeys();
                         bootTitle.setText("正在重新连接桌面 (" + reason + ")...");
                         if (!UbuntuRuntime.isDesktopRunning()) {
                             firstFrameShown = false;
@@ -430,6 +442,7 @@ public final class MainActivity extends Activity {
                 @Override
                 public void onDisconnected(String reason) {
                     main.post(() -> {
+                        controls.releasePressedKeys();
                         bootTitle.setText("正在重新连接桌面 (" + reason + ")...");
                         if (!UbuntuRuntime.isDesktopRunning()) {
                             firstFrameShown = false;

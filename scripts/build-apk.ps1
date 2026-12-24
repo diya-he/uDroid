@@ -24,7 +24,7 @@ Write-Host "[2/6] Linking base.apk..."
 & $Aapt2 link --debug-mode -o "$Out\base.apk" -I $Jar `
     --manifest "$Root\app\AndroidManifest.xml" `
     --java "$Out\gen" `
-    --version-code 7 --version-name "0.4.0" `
+    --version-code 8 --version-name "0.4.1" `
     "$Out\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 

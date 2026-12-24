@@ -58,6 +58,8 @@ void g_variant_new_string(void){}
 void g_variant_new_uint32(void){}
 void g_variant_new_boolean(void){}
 void g_variant_get(void){}
+void g_variant_get_child(void){}
+void g_variant_n_children(void){}
 void g_variant_get_string(void){}
 void g_variant_lookup(void){}
 void g_variant_unref(void){}
@@ -67,6 +69,8 @@ void g_variant_type_checked_(void){}
 EOF
 
 cat > "$STUBS/stub_gio.c" << 'EOF'
+void g_settings_new(void){}
+void g_settings_get_value(void){}
 void g_bus_get_sync(void){}
 void g_dbus_connection_call(void){}
 void g_dbus_connection_call_finish(void){}

@@ -1,6 +1,6 @@
 # uDroid
 
-[English](README.md) · 简体中文 · [下载 ARM64 安装包](https://github.com/diya-he/uDroid/releases/tag/v0.4.0)
+[English](README.md) · 简体中文 · [下载 ARM64 安装包](https://github.com/diya-he/uDroid/releases/download/v0.4.1/uDroid-v0.4.1-arm64.apk)
 
 在 ARM64 Android 设备上运行 **Ubuntu 26.04 LTS**，使用 GNOME Shell 和 Ubuntu Dock。Ubuntu 用户空间与 Android 共用内核，无需 Root、虚拟机或 CPU 模拟。本版仅提供 Ubuntu 26.04。
 
@@ -10,7 +10,7 @@
 
 ## 安装与升级
 
-1. 安装 [uDroid v0.4.0](https://github.com/diya-he/uDroid/releases/tag/v0.4.0)。应用要求 ARM64 和 Android 8.0 以上系统。GPU 转发需要 Android 10 或更高版本以及兼容的驱动。
+1. 安装 [uDroid v0.4.1](https://github.com/diya-he/uDroid/releases/tag/v0.4.1)。应用要求 ARM64 和 Android 8.0 以上系统。GPU 转发需要 Android 10 或更高版本以及兼容的驱动。
 2. 首次使用时，选择下载镜像源并点 **一键安装 · GNOME 50**。保持联网，等待应用下载 Ubuntu Base、校验 SHA-256 并安装桌面。Chromium 和 VS Code 为可选下载项。
 3. 点 **启动桌面** 进入 Ubuntu。Android 控制栏使用中文，Ubuntu 默认使用中文环境，同时提供英文语言支持。
 
@@ -24,6 +24,8 @@
 | --- | --- |
 | 调清晰度与字号 | 点 **分辨率**。在 2960 × 1848 平板上，1.5× 对应 1972 × 1232，1.75× 对应 1690 × 1056，2× 对应 1480 × 924。应用会记住选择。 |
 | 滚动与右键 | 双指滑动连续滚动，双指轻点触发右键。控制栏可在直触与触控板模式间切换。 |
+| 切换中英文（v0.4.1） | 在默认的 Ubuntu 智能拼音下，单按左或右 **Shift**，松手切换。也可轻点控制栏的 **Shift**。 |
+| 输入大写字母（v0.4.1） | 按 **Caps Lock** 或控制栏的 **Caps** 锁定大写，再按一次恢复小写。关闭大写锁定时，按住 **Shift** 输入一个或多个大写字母，松手后继续用原来的输入模式。 |
 | 查看 CPU、GPU 与帧率 | 点 **性能** 开关浮窗。点 Ubuntu Dock 的系统监视器图标，查看各核心曲线和进程列表。 |
 | 切换窗口动画 | **菜单 → 切换 GNOME 窗口动画**。旧版关闭过动画的用户也能重新开启。 |
 | 保留后台运行 | **菜单 → 返回主页** 会保留会话。点 **回到桌面** 继续使用。 |
