@@ -1,0 +1,11 @@
+*.sh text eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol
+app/assets/gpu/udroid-gpu text eol=lf
+app/assets/gpu/udroid-gpu-check binary
+app/assets/gpu/*.so* binary
+app/lib/**/*.so binary
+
+# Preserve upstream licence text, signed archive key headers and patch context.
+app/assets/gpu/COPYING.* -text -whitespace
+app/assets/xtradeb.asc -text whitespace=-blank-at-eol
+tests/*.py text eol=lf

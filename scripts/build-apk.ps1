@@ -21,51 +21,57 @@ Write-Host "[1/6] Compiling resources with aapt2..."
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 
 Write-Host "[2/6] Linking base.apk..."
-$AssetArgs = @()
-if (Test-Path "$Root\app\assets") {
-    $AssetArgs = @("-A", "$Root\app\assets")
-}
 & $Aapt2 link --debug-mode -o "$Out\base.apk" -I $Jar `
     --manifest "$Root\app\AndroidManifest.xml" `
     --java "$Out\gen" `
-    --version-code 4 --version-name "0.2.0" `
-    @AssetArgs `
+    --version-code 7 --version-name "0.4.0" `
     "$Out\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[3/6] Compiling Java sources..."
 $JavaFiles = @(Get-ChildItem "$Root\app\src", "$Out\gen" -Recurse -Filter "*.java" | Select-Object -ExpandProperty FullName)
-$LibJars = @()
-if (Test-Path "$Root\app\libs") {
-    $LibJars = @(Get-ChildItem "$Root\app\libs" -Filter "*.jar" | Select-Object -ExpandProperty FullName)
-}
-$ClassPath = (@($Jar) + $LibJars) -join ";"
+$ClassPath = $Jar
 & javac --release 11 -Xlint:-options -encoding UTF-8 -cp $ClassPath -d "$Out\classes" $JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "[4/6] Running d8..."
 $ClassFiles = @(Get-ChildItem "$Out\classes" -Recurse -Filter "*.class" | Select-Object -ExpandProperty FullName)
-$DexInputs = $ClassFiles + $LibJars
+$DexInputs = $ClassFiles
 & $D8 --lib $Jar --min-api 26 --output "$Out\dex" @DexInputs
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
-Write-Host "[5/6] Packing classes.dex and libchrootng.so into APK..."
+Write-Host "[5/6] Packing classes.dex, chroot-ng and Venus host libraries..."
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::Open("$Out\base.apk", [System.IO.Compression.ZipArchiveMode]::Update)
 try {
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
         $zip, "$Out\dex\classes.dex", "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    # Windows aapt2 can emit literal backslashes in nested -A entries.
+    # AssetManager requires slash-separated paths on Android.
+    $Assets = Join-Path $Root "app\assets"
+    foreach ($file in (Get-ChildItem -LiteralPath $Assets -File -Recurse | Sort-Object FullName)) {
+        $path = $file.FullName.Substring($Assets.Length + 1).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $zip, $file.FullName, "assets/$path", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+    foreach ($asset in @("libvulkan_virtio.so", "libEGL_udroid.so.0", "libgallium-25.0.7.so",
+                         "libudroid_capture.so", "venus.json", "egl.json", "udroid-gpu", "udroid-gpu-check")) {
+        if (!$zip.GetEntry("assets/gpu/$asset")) { throw "Missing GPU asset: $asset" }
+    }
     # Store native lib uncompressed (Android best practice for page-aligned ELF loading)
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-        $zip, "$Root\app\lib\arm64-v8a\libchrootng.so", "lib/arm64-v8a/libchrootng.so",
-        [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+    foreach ($lib in @("libchrootng.so", "libepoxy.so", "libvirglrenderer.so",
+                        "libvirgl_render_server.so", "libvirgl_test_server.so")) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $zip, "$Root\app\lib\arm64-v8a\$lib", "lib/arm64-v8a/$lib",
+            [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+    }
 } finally {
     $zip.Dispose()
 }
 
 Write-Host "[6/6] Aligning and signing APK..."
-& $ZipAlign -p -f 4 "$Out\base.apk" "$Out\aligned.apk"
+& $ZipAlign -P 16 -f 4 "$Out\base.apk" "$Out\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 $Keystore = "$Root\build\debug.keystore"

@@ -30,11 +30,7 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * Clean, airy Android Material Design 3 (Material You) home & multi-distro manager.
- * One-tap mirror download & full desktop installation for Ubuntu (GNOME), Debian (GNOME),
- * Fedora (GNOME), Kali (XFCE4), and Alpine (XFCE4).
- */
+/** Launcher and installer for the Ubuntu desktop. */
 public final class HomeActivity extends Activity {
     private SharedPreferences prefs;
     private String selectedMirror;
@@ -42,7 +38,6 @@ public final class HomeActivity extends Activity {
     private LinearLayout mirrorRow;
     private TextView probeBadge;
     private LinearLayout installedSection;
-    private LinearLayout catalogContainer;
     private String lastProbeRaw = "检测中...";
 
     @Override
@@ -64,7 +59,14 @@ public final class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        DesktopSession.observe(this::refreshCards);
         refreshCards();
+    }
+
+    @Override
+    protected void onPause() {
+        DesktopSession.observe(null);
+        super.onPause();
     }
 
     private void setupEdgeToEdge() {
@@ -91,7 +93,9 @@ public final class HomeActivity extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setPadding(dp(24), dp(24), dp(24), dp(36));
-        scroll.addView(page);
+        int width = getResources().getDisplayMetrics().widthPixels;
+        scroll.addView(page, new android.widget.FrameLayout.LayoutParams(
+                Math.min(width, dp(750)), LinearLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
 
         if (Build.VERSION.SDK_INT >= 30) {
             page.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -119,7 +123,7 @@ public final class HomeActivity extends Activity {
         titleCol.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("ARM64 原生 Linux 完整桌面 · 免 Root / 免虚拟机");
+        subtitle.setText("Ubuntu 桌面 · ARM64 · 无需 Root");
         subtitle.setTextColor(getColor(R.color.md_on_surface_variant));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         subtitle.setPadding(0, dp(2), 0, 0);
@@ -158,18 +162,10 @@ public final class HomeActivity extends Activity {
         mirrorBar.addView(mirrorRow);
         page.addView(mirrorBar);
 
-        // Installed Distros section
+        // A single Ubuntu installation retains the existing data directory.
         installedSection = new LinearLayout(this);
         installedSection.setOrientation(LinearLayout.VERTICAL);
         page.addView(installedSection);
-
-        // Available Distros Catalog section
-        TextView catHeader = sectionTitle("一键下载 Linux 完整桌面");
-        page.addView(catHeader);
-
-        catalogContainer = new LinearLayout(this);
-        catalogContainer.setOrientation(LinearLayout.VERTICAL);
-        page.addView(catalogContainer);
 
         setContentView(scroll);
         renderMirrorChips();
@@ -207,73 +203,25 @@ public final class HomeActivity extends Activity {
         }
     }
 
-    private void refreshCards() {
+    void refreshCards() {
         installedSection.removeAllViews();
-        catalogContainer.removeAllViews();
+        DistroCatalog.Distro d = DistroCatalog.UBUNTU;
+        boolean installed = UbuntuRuntime.isInstalled(this, d.id);
+        installedSection.addView(sectionTitle(installed ? "我的桌面" : "安装 Ubuntu"));
+        installedSection.addView(buildDistroCard(d, installed));
 
-        List<DistroCatalog.Distro> installed = new ArrayList<>();
-        List<DistroCatalog.Distro> available = new ArrayList<>();
-        for (DistroCatalog.Distro d : DistroCatalog.ALL) {
-            if (UbuntuRuntime.isInstalled(this, d.id)) installed.add(d);
-            else available.add(d);
-        }
-
-        boolean twoCols = getResources().getConfiguration().screenWidthDp >= 720;
-
-        if (!installed.isEmpty()) {
-            installedSection.addView(sectionTitle("已安装系统"));
-            populateGrid(installedSection, installed, true, twoCols);
-        }
-
-        if (!available.isEmpty()) {
-            populateGrid(catalogContainer, available, false, twoCols);
-        } else {
-            TextView done = new TextView(this);
-            done.setText("全部发行版均已安装。");
-            done.setTextColor(getColor(R.color.md_on_surface_variant));
-            done.setPadding(dp(4), dp(8), dp(4), dp(8));
-            catalogContainer.addView(done);
-        }
-    }
-
-    private void populateGrid(LinearLayout parent, List<DistroCatalog.Distro> items, boolean isInstalled, boolean twoCols) {
-        if (!twoCols) {
-            for (DistroCatalog.Distro d : items) {
-                parent.addView(buildDistroCard(d, isInstalled));
-            }
-            return;
-        }
-        for (int i = 0; i < items.size(); i += 2) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            row.setLayoutParams(rlp);
-
-            View left = buildDistroCard(items.get(i), isInstalled);
-            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            llp.rightMargin = dp(7);
-            llp.bottomMargin = dp(14);
-            row.addView(left, llp);
-
-            if (i + 1 < items.size()) {
-                View right = buildDistroCard(items.get(i + 1), isInstalled);
-                LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-                rclp.leftMargin = dp(7);
-                rclp.bottomMargin = dp(14);
-                row.addView(right, rclp);
-            } else {
-                View spacer = new View(this);
-                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, 1, 1f);
-                slp.leftMargin = dp(7);
-                row.addView(spacer, slp);
-            }
-            parent.addView(row);
-        }
+        TextView tip = new TextView(this);
+        tip.setText(installed ? "返回主页会保留 Ubuntu 会话。暂时不用时，点「结束」可停止后台运行。"
+                : "安装需要联网下载 Ubuntu 基础镜像和桌面软件，请预留足够的存储空间。");
+        tip.setTextColor(getColor(R.color.md_on_surface_variant));
+        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tip.setPadding(dp(4), dp(4), dp(4), dp(16));
+        installedSection.addView(tip);
     }
 
     private View buildDistroCard(DistroCatalog.Distro d, boolean isInstalled) {
-        boolean runningNow = d.id.equals(UbuntuRuntime.activeDistroId());
+        boolean runningNow = DesktopSession.busy() && !DesktopSession.installing();
+        boolean stopping = DesktopSession.stopping();
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -329,7 +277,8 @@ public final class HomeActivity extends Activity {
         meta.addView(verTv);
 
         TextView badge = new TextView(this);
-        badge.setText(runningNow ? "运行中" : d.badge);
+        badge.setText(stopping ? "正在结束" : DesktopSession.installing() ? "安装中"
+                : runningNow ? "运行中" : isInstalled ? "已停止" : "待安装");
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         badge.setTextColor(runningNow ? getColor(R.color.md_ok) : getColor(R.color.md_on_primary_container));
         badge.setPadding(dp(10), dp(4), dp(10), dp(4));
@@ -343,7 +292,11 @@ public final class HomeActivity extends Activity {
 
         // Description
         TextView desc = new TextView(this);
-        desc.setText(d.description);
+        String rendering = runningNow ? UbuntuRuntime.gpuStatus()
+                : GpuBridge.enabled(this, d.id) ? "自动检测 Mali-G720" : "软件渲染 · llvmpipe";
+        desc.setText(stopping ? "正在关闭 Ubuntu 应用和后台服务…"
+                : (runningNow ? "当前渲染  " : "图形设置  ") + rendering
+                + (isInstalled ? "" : "\n包含 Ubuntu Dock、文件、终端和系统监视器。"));
         desc.setTextColor(getColor(R.color.md_on_surface_variant));
         desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         desc.setLineSpacing(dp(2), 1.0f);
@@ -362,16 +315,26 @@ public final class HomeActivity extends Activity {
             LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, dp(42));
             lbp.rightMargin = dp(10);
+            launchBtn.setEnabled(!stopping && !DesktopSession.installing());
             actions.addView(launchBtn, lbp);
+            if (runningNow) {
+                Button end = mdButton("结束", Color.TRANSPARENT,
+                        getColor(R.color.md_error), getColor(R.color.md_error));
+                end.setOnClickListener(v -> DesktopSession.confirm(this));
+                end.setEnabled(!stopping);
+                actions.addView(end, new LinearLayout.LayoutParams(lbp));
+            }
 
             Button manageBtn = mdButton("管理",
                     Color.TRANSPARENT, getColor(R.color.md_primary), getColor(R.color.md_outline));
+            manageBtn.setEnabled(!stopping && !DesktopSession.installing());
             manageBtn.setOnClickListener(v -> showManageDialog(d));
             actions.addView(manageBtn, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)));
         } else {
             Button installBtn = mdButton("一键安装 · " + d.desktopLabel,
                     getColor(R.color.md_primary_container), getColor(R.color.md_on_primary_container), 0);
+            installBtn.setEnabled(!DesktopSession.busy());
             installBtn.setOnClickListener(v -> startInstallWithDialog(d));
             actions.addView(installBtn, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)));
@@ -388,14 +351,15 @@ public final class HomeActivity extends Activity {
     }
 
     private void showManageDialog(DistroCatalog.Distro d) {
-        String currentDe = UbuntuRuntime.preferredDesktop(this, d.id);
         List<String> labels = new ArrayList<>();
         labels.add("启动桌面");
-        if (UbuntuRuntime.hasGnome(this, d.id) && UbuntuRuntime.hasXfce(this, d.id)) {
-            labels.add("切换默认桌面（当前：" + ("gnome".equals(currentDe) ? "GNOME" : "XFCE4") + "）");
+        if (GpuBridge.supported(d.id)) {
+            labels.add("GPU 转发（" + (GpuBridge.enabled(this, d.id) ? "自动检测" : "软件渲染") + "）");
         }
-        labels.add("修复 / 重新安装依赖");
-        labels.add("卸载此发行版");
+        if (!DesktopSession.busy()) {
+            labels.add("修复 / 重新安装依赖");
+            labels.add("卸载 Ubuntu");
+        }
 
         new AlertDialog.Builder(this)
                 .setTitle(d.name)
@@ -403,11 +367,8 @@ public final class HomeActivity extends Activity {
                     String picked = labels.get(which);
                     if (picked.startsWith("启动")) {
                         launchDistro(d.id);
-                    } else if (picked.startsWith("切换")) {
-                        String next = "gnome".equals(currentDe) ? "xfce" : "gnome";
-                        UbuntuRuntime.setPreferredDesktop(this, d.id, next);
-                        Toast.makeText(this, "已切换为 " + ("gnome".equals(next) ? "GNOME" : "XFCE4"), Toast.LENGTH_SHORT).show();
-                        refreshCards();
+                    } else if (picked.startsWith("GPU")) {
+                        GpuBridge.showOptions(this, d.id);
                     } else if (picked.startsWith("修复")) {
                         startInstallWithDialog(d);
                     } else if (picked.startsWith("卸载")) {
@@ -428,6 +389,7 @@ public final class HomeActivity extends Activity {
     }
 
     private void startInstallWithDialog(DistroCatalog.Distro distro) {
+        if (!DesktopSession.beginInstall()) return;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         LinearLayout box = new LinearLayout(this);
@@ -516,7 +478,7 @@ public final class HomeActivity extends Activity {
             public void onDone() {
                 runOnUiThread(() -> {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    if (UbuntuRuntime.activeDistroId() == null) BackgroundService.stop();
+                    DesktopSession.endInstall();
                     phaseTv.setText(distro.name + " 安装成功！");
                     pb.setProgress(100);
                     closeBtn.setEnabled(true);
@@ -533,7 +495,7 @@ public final class HomeActivity extends Activity {
             public void onError(String message) {
                 runOnUiThread(() -> {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    if (UbuntuRuntime.activeDistroId() == null) BackgroundService.stop();
+                    DesktopSession.endInstall();
                     phaseTv.setText("安装失败：" + message);
                     phaseTv.setTextColor(getColor(R.color.md_error));
                     logScroll.setVisibility(View.VISIBLE);
@@ -585,7 +547,9 @@ public final class HomeActivity extends Activity {
         b.setStateListAnimator(null);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        b.setPadding(dp(20), 0, dp(20), 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(14), 0, dp(14), 0);
         b.setBackground(pillRipple(fillColor, strokeColor, dp(21)));
         b.setGravity(Gravity.CENTER);
         return b;

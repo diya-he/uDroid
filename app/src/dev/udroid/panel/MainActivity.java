@@ -41,6 +41,8 @@ public final class MainActivity extends Activity {
     private ImmersiveMode immersive;
     private DesktopView desktopView;
     private DesktopControls controls;
+    private PerformanceHud performance;
+    private static final String SHOW_METRICS = "show_performance";
     private LinearLayout bootOverlay;
     private TextView bootTitle;
     private TextView bootLogLine;
@@ -51,9 +53,23 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
 
     private DistroCatalog.Distro distro;
-    private float displayScale = 2.0f;
-    private boolean firstFrameShown;
+    private float displayScale;
+    private volatile boolean firstFrameShown;
+    private boolean resumed;
     private int lastViewW, lastViewH;
+
+    static void disconnectIfVisible() {
+        MainActivity a = visibleRef == null ? null : visibleRef.get();
+        if (a != null && !a.isDestroyed()) {
+            a.disconnectClients();
+            if (a.bootOverlay != null) {
+                a.bootOverlay.animate().cancel();
+                a.bootOverlay.setAlpha(1f);
+                a.bootTitle.setText("正在结束 Ubuntu…");
+                a.bootOverlay.setVisibility(View.VISIBLE);
+            }
+        }
+    }
 
     static void finishIfVisible() {
         MainActivity a = visibleRef == null ? null : visibleRef.get();
@@ -69,11 +85,10 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         visibleRef = new WeakReference<>(this);
         prefs = getSharedPreferences(UbuntuRuntime.PREFS, MODE_PRIVATE);
-        displayScale = prefs.getFloat(UbuntuRuntime.PREF_SCALE, 2.0f);
-
-        String requested = getIntent().getStringExtra(EXTRA_DISTRO_ID);
-        if (requested == null) requested = UbuntuRuntime.activeDistroId();
-        distro = DistroCatalog.byId(requested);
+        float defaultScale = getResources().getConfiguration().smallestScreenWidthDp >= 600
+                ? 1.75f : 2.0f;
+        displayScale = prefs.getFloat(UbuntuRuntime.PREF_SCALE, defaultScale);
+        distro = DistroCatalog.UBUNTU;
 
         if (!UbuntuRuntime.isInstalled(this, distro.id)) {
             startActivity(new Intent(this, HomeActivity.class));
@@ -101,6 +116,14 @@ public final class MainActivity extends Activity {
             }
 
             @Override
+            public boolean onScroll(float dx, float dy, boolean finish) {
+                DirectBridgeClient b = bridge;
+                if (b == null || !b.isConnected()) return false;
+                b.sendScroll(dx, dy, finish);
+                return true;
+            }
+
+            @Override
             public void onSurfaceSizeChanged(int viewW, int viewH) {
                 lastViewW = viewW;
                 lastViewH = viewH;
@@ -109,6 +132,9 @@ public final class MainActivity extends Activity {
         });
         root.addView(desktopView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        performance = new PerformanceHud(this);
+        desktopView.setDesktopDrawListener(performance::frame);
+        root.addView(performance);
 
         controls = new DesktopControls(this, new DesktopControls.Host() {
             @Override
@@ -152,6 +178,13 @@ public final class MainActivity extends Activity {
             }
 
             @Override
+            public void onTogglePerformance() {
+                boolean enabled = !prefs.getBoolean(SHOW_METRICS, false);
+                prefs.edit().putBoolean(SHOW_METRICS, enabled).apply();
+                performance.active(enabled);
+            }
+
+            @Override
             public void onToggleAudio() {
                 if (audio != null) audio.setMuted(!audio.isMuted());
             }
@@ -164,6 +197,11 @@ public final class MainActivity extends Activity {
             @Override
             public void onOpenTerminal() {
                 UbuntuRuntime.openTerminalAsync(MainActivity.this, distro.id);
+            }
+
+            @Override
+            public void onEndSession() {
+                DesktopSession.confirm(MainActivity.this);
             }
 
             @Override
@@ -220,12 +258,16 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        if (performance != null) performance.active(prefs.getBoolean(SHOW_METRICS, false));
         if (desktopView != null) desktopView.onResume();
         if (immersive != null) immersive.apply();
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
+        if (performance != null) performance.active(false);
         if (desktopView != null) desktopView.onPause();
         if (immersive != null) immersive.cancel();
         super.onPause();
@@ -239,11 +281,17 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        disconnectClients();
+        if (visibleRef != null && visibleRef.get() == this) visibleRef.clear();
+        super.onDestroy();
+    }
+
+    private void disconnectClients() {
         UbuntuRuntime.setLogSink(null);
+        if (performance != null) performance.active(false);
         if (bridge != null) { bridge.stop(); bridge = null; }
         if (rfb != null) { rfb.stop(); rfb = null; }
         if (audio != null) { audio.stop(); audio = null; }
-        super.onDestroy();
     }
 
     @Override
@@ -266,22 +314,22 @@ public final class MainActivity extends Activity {
             if (bootLogLine != null) bootLogLine.setText(line);
         }));
 
-        BackgroundService.start(this, distro.name);
 
         DisplayMetrics dm = getResources().getDisplayMetrics();
         int initW = Math.max(800, Math.round(dm.widthPixels / displayScale) & ~1);
         int initH = Math.max(600, Math.round(dm.heightPixels / displayScale) & ~1);
         int dpi = displayScale >= 1.8f ? 112 : (displayScale >= 1.3f ? 132 : 168);
 
-        new Thread(() -> {
-            boolean started = UbuntuRuntime.startDesktop(this, distro.id, initW, initH, dpi);
+        DesktopSession.open(this, initW, initH, dpi, started -> {
+            if (isFinishing() || isDestroyed()) return;
             if (!started) {
-                main.post(() -> bootTitle.setText("启动失败，请从顶部控制栏查看日志"));
+                bootTitle.setText("启动失败，请返回主页后重试");
                 return;
             }
-            main.post(() -> bootTitle.setText("正在连接 " + distro.name + " 图形桌面..."));
+            performance.active(resumed && prefs.getBoolean(SHOW_METRICS, false));
+            bootTitle.setText("正在连接 Ubuntu 图形桌面…");
             startClients();
-        }, "udroid-boot").start();
+        });
     }
 
     private void startClients() {
@@ -295,6 +343,7 @@ public final class MainActivity extends Activity {
                 public void onConnected(int width, int height) {
                     main.post(() -> {
                         bootTitle.setText("直连零拷贝桌面 (" + width + "×" + height + ")");
+                        desktopView.moveCursorFromServer(width / 2, height / 2);
                         if (lastViewW > 0 && lastViewH > 0) applyDynamicResolution(lastViewW, lastViewH);
                     });
                 }
@@ -487,14 +536,16 @@ public final class MainActivity extends Activity {
     }
 
     private void showResolutionDialog() {
-        final String[] labels = new String[] {
-                "2.5x 极速流畅（帧率最高，低负载推荐）",
-                "2x 舒适缩放（默认，清晰与流畅均衡）",
-                "1.5x 高清模式（更大视野）",
-                "1.25x 超清模式",
-                "1x 物理原生像素"
-        };
-        final float[] scales = new float[] { 2.5f, 2.0f, 1.5f, 1.25f, 1.0f };
+        final float[] scales = { 2.5f, 2f, 1.75f, 1.5f, 1.25f, 1f };
+        final String[] labels = { "2.5×  低负载", "2×  舒适", "1.75×  均衡", "1.5×  高清",
+                "1.25×  超清", "1×  原生像素" };
+        for (int i = 0; i < scales.length; i++) {
+            if (lastViewW > 0 && lastViewH > 0) {
+                int w = Math.max(640, Math.min(4096, Math.round(lastViewW / scales[i]) & ~1));
+                int h = Math.max(480, Math.min(4096, Math.round(lastViewH / scales[i]) & ~1));
+                labels[i] += "    " + w + " × " + h;
+            }
+        }
         int checked = 0;
         for (int i = 0; i < scales.length; i++) {
             if (Math.abs(scales[i] - displayScale) < 0.05f) checked = i;
@@ -513,17 +564,15 @@ public final class MainActivity extends Activity {
 
     private void showMenuDialog() {
         boolean rewrite = prefs.getBoolean(UbuntuRuntime.PREF_REWRITE, true);
-        String de = UbuntuRuntime.preferredDesktop(this, distro.id);
-        boolean canSwitchDe = UbuntuRuntime.hasGnome(this, distro.id) && UbuntuRuntime.hasXfce(this, distro.id);
-
         java.util.List<String> items = new java.util.ArrayList<>();
-        items.add("返回发行版管理主页（保持后台运行）");
+        items.add("返回主页（保持后台运行）");
         items.add("网络与 Android VPN 状态");
         items.add("查看运行日志与诊断");
-        items.add("重启当前桌面");
-        if (canSwitchDe) {
-            items.add("切换桌面环境（当前：" + ("gnome".equals(de) ? "GNOME" : "XFCE4") + "）");
+        if (GpuBridge.supported(distro.id)) {
+            items.add("GPU 转发（" + UbuntuRuntime.gpuStatus() + "）");
         }
+        items.add("重启当前桌面");
+        items.add("切换 GNOME 窗口动画");
         items.add("切换加速模式（当前：" + (rewrite ? "svc 重写加速" : "纯 SIGSYS 兼容") + "）");
         items.add("完全关闭 Linux 桌面");
 
@@ -548,26 +597,30 @@ public final class MainActivity extends Activity {
                                 .show();
                     } else if (picked.startsWith("查看")) {
                         showLogsDialog();
+                    } else if (picked.startsWith("GPU")) {
+                        GpuBridge.showOptions(this, distro.id);
                     } else if (picked.startsWith("重启")) {
-                        UbuntuRuntime.stopAll();
-                        bootDesktop();
-                    } else if (picked.startsWith("切换桌面")) {
-                        String nextDe = "gnome".equals(de) ? "xfce" : "gnome";
-                        UbuntuRuntime.setPreferredDesktop(this, distro.id, nextDe);
-                        UbuntuRuntime.stopAll();
-                        bootDesktop();
+                        DesktopSession.stop(this, () -> {
+                            if (!isFinishing() && !isDestroyed()) bootDesktop();
+                        });
+                    } else if (picked.startsWith("切换 GNOME")) {
+                        UbuntuRuntime.toggleAnimations(this, distro.id);
                     } else if (picked.startsWith("切换加速")) {
                         prefs.edit().putBoolean(UbuntuRuntime.PREF_REWRITE, !rewrite).apply();
                         Toast.makeText(this, "已切换，重启桌面后生效", Toast.LENGTH_SHORT).show();
                     } else if (picked.startsWith("完全关闭")) {
-                        UbuntuRuntime.stopAll();
-                        BackgroundService.stop();
-                        startActivity(new Intent(this, HomeActivity.class));
-                        finish();
+                        DesktopSession.confirm(this);
                     }
                 })
                 .setNegativeButton("关闭", null)
                 .show();
+    }
+
+    @Override
+    public void dump(String prefix, java.io.FileDescriptor fd, java.io.PrintWriter writer, String[] args) {
+        super.dump(prefix, fd, writer, args);
+        if (performance != null) writer.println(prefix + "uDroid desktop draws="
+                + performance.desktopDraws() + " uptimeMs=" + android.os.SystemClock.uptimeMillis());
     }
 
     private void showLogsDialog() {

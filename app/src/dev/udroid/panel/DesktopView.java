@@ -27,13 +27,14 @@ import javax.microedition.khronos.opengles.GL10;
 /**
  * Hardware-accelerated OpenGL ES 3.0 desktop surface supporting:
  * 1) Zero-copy mmap SHM dirty-rect uploads (GL_UNPACK_ROW_LENGTH) from udroid-bridge
- * 2) Legacy RFB int[] dirty-rect uploads (for XFCE4 / X11 fallback)
+ * 2) Legacy RFB int[] dirty-rect uploads (for X11 fallback)
  * 3) Zero-latency 120 Hz GPU cursor sprite with hidden Android system pointer (PointerIcon.TYPE_NULL)
  * 4) Direct Touch, Trackpad, Physical Mouse (including right-click & wheel), and Stylus input.
  */
 final class DesktopView extends GLSurfaceView {
     interface InputTarget {
         void onPointer(int x, int y, int buttonMask);
+        boolean onScroll(float dx, float dy, boolean finish);
         void onSurfaceSizeChanged(int viewW, int viewH);
     }
 
@@ -60,12 +61,34 @@ final class DesktopView extends GLSurfaceView {
     private boolean cursorTexDirty = false;
     private float cursorX = 120f, cursorY = 120f;
     private boolean showCursor = true;
+    private volatile int cursorRevision;
+    private volatile int renderedCursorRevision;
+    private volatile long lastDesktopMs;
+    private boolean dragRenderPending;
+    private final Runnable renderDragIfNeeded = this::drawLateCursor;
+
+    private void drawLateCursor() {
+        dragRenderPending = false;
+        if (renderedCursorRevision == cursorRevision) return;
+        long elapsed = android.os.SystemClock.uptimeMillis() - lastDesktopMs;
+        if (elapsed < 22 && (activeButtons & 7) != 0) {
+            dragRenderPending = true;
+            main.postDelayed(renderDragIfNeeded, 22 - elapsed);
+        } else {
+            requestRender();
+        }
+    }
 
     private int viewW = 1, viewH = 1;
     private final RectF dstRect = new RectF();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final PointerIcon hiddenPointer;
     private InputTarget target;
+    private volatile Runnable onDesktopDraw;
+
+    void setDesktopDrawListener(Runnable listener) {
+        onDesktopDraw = listener;
+    }
 
     // Input state
     private boolean trackpadMode = false;
@@ -74,12 +97,14 @@ final class DesktopView extends GLSurfaceView {
     private int activeButtons = 0;
 
     // Gesture tracking
+    private final float[] pointerPosition = new float[2];
     private int primaryId = -1;
     private float downX, downY, lastX, lastY;
     private float scrollAccumX, scrollAccumY;
     private boolean dragging;
     private boolean twoFingerMode;
     private boolean twoFingerMoved;
+    private boolean smoothScrolling;
     private boolean longPressTriggered;
     private long lastTapTime;
     private boolean doubleTapDragging;
@@ -149,6 +174,28 @@ final class DesktopView extends GLSurfaceView {
         this.target = t;
     }
 
+    // Layout pixels determine touch coordinates. The independent EGL buffer
+    // only needs as many pixels as the guest provides. SurfaceFlinger scales it.
+    @Override
+    protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+        super.onSizeChanged(w, h, oldW, oldH);
+        if (w < 1 || h < 1) return;
+        synchronized (fbLock) {
+            viewW = w;
+            viewH = h;
+            recomputeLayoutLocked(w, h);
+        }
+        if (target != null) target.onSurfaceSizeChanged(w, h);
+        requestRender();
+    }
+
+    private void sizeDirectSurface(int width, int height) {
+        synchronized (fbLock) {
+            if (shmBuf == null || fbW != width || fbH != height) return;
+        }
+        getHolder().setFixedSize(width, height);
+    }
+
     void setTrackpadMode(boolean enabled) {
         this.trackpadMode = enabled;
     }
@@ -161,6 +208,7 @@ final class DesktopView extends GLSurfaceView {
     void updateShmFrame(ByteBuffer mapped, int fbOffset, int w, int h, int format,
                         int dx, int dy, int dw, int dh) {
         synchronized (fbLock) {
+            lastDesktopMs = android.os.SystemClock.uptimeMillis();
             rfbPixels = null;
             shmBuf = mapped;
             shmFbOffset = fbOffset;
@@ -168,6 +216,7 @@ final class DesktopView extends GLSurfaceView {
             if (fbW != w || fbH != h) {
                 fbW = w;
                 fbH = h;
+                main.post(() -> sizeDirectSurface(w, h));
                 cursorX = Math.min(cursorX, Math.max(0, w - 1));
                 cursorY = Math.min(cursorY, Math.max(0, h - 1));
                 recomputeLayoutLocked(viewW, viewH);
@@ -211,7 +260,7 @@ final class DesktopView extends GLSurfaceView {
         requestRender();
     }
 
-    /** Legacy RFB int[] frame update (XFCE4 / X11 fallback). */
+    /** Legacy RFB int[] frame update (X11 fallback). */
     void updateFrame(int[] pixels, int w, int h, Rect dirtyRect) {
         synchronized (fbLock) {
             shmBuf = null;
@@ -317,11 +366,24 @@ final class DesktopView extends GLSurfaceView {
     }
 
     private void emitPointer(int mask) {
+        boolean continuousDrag = (mask & 7) != 0 && activeButtons == mask;
         activeButtons = mask;
         if (target != null) {
             target.onPointer(Math.round(cursorX), Math.round(cursorY), mask);
         }
-        if (cursorVisible) requestRender();
+        if (!cursorVisible) return;
+        cursorRevision++;
+        // A moving window normally delivers a frame with the current cursor.
+        // Avoid an extra fullscreen swap per touch event. Still render the
+        // cursor independently when the guest does not repaint.
+        if (continuousDrag && shmBuf != null) {
+            if (!dragRenderPending) {
+                dragRenderPending = true;
+                main.postDelayed(renderDragIfNeeded, 16);
+            }
+        } else {
+            requestRender();
+        }
     }
 
     private void sendClickAtCursor(int buttonBit) {
@@ -358,7 +420,7 @@ final class DesktopView extends GLSurfaceView {
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
-        float[] pt = new float[2];
+        float[] pt = pointerPosition;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_ENTER) {
             if (mapToFb(event.getX(), event.getY(), pt)) {
@@ -409,7 +471,7 @@ final class DesktopView extends GLSurfaceView {
     }
 
     private boolean handleHardwarePointer(MotionEvent e) {
-        float[] pt = new float[2];
+        float[] pt = pointerPosition;
         if (mapToFb(e.getX(), e.getY(), pt)) {
             cursorX = pt[0];
             cursorY = pt[1];
@@ -430,7 +492,7 @@ final class DesktopView extends GLSurfaceView {
 
     private boolean handleDirectTouch(MotionEvent e) {
         int action = e.getActionMasked();
-        float[] pt = new float[2];
+        float[] pt = pointerPosition;
         switch (action) {
             case MotionEvent.ACTION_DOWN:
                 main.removeCallbacks(longPressRunnable);
@@ -469,10 +531,10 @@ final class DesktopView extends GLSurfaceView {
                     float dy = cy - lastY;
                     lastX = cx;
                     lastY = cy;
-                    if (Math.hypot(dx, dy) > 2f) twoFingerMoved = true;
                     handleTwoFingerScroll(dx, dy);
                     return true;
                 }
+                if (twoFingerMode) return true;
                 if (longPressTriggered) return true;
                 int idx = e.findPointerIndex(primaryId);
                 if (idx < 0) return true;
@@ -481,6 +543,10 @@ final class DesktopView extends GLSurfaceView {
                     if (Math.hypot(px - downX, py - downY) > touchSlop) {
                         main.removeCallbacks(longPressRunnable);
                         dragging = true;
+                        if (mapToFb(downX, downY, pt)) {
+                            cursorX = pt[0];
+                            cursorY = pt[1];
+                        }
                         emitPointer(1);
                     }
                 }
@@ -492,6 +558,7 @@ final class DesktopView extends GLSurfaceView {
                 return true;
 
             case MotionEvent.ACTION_POINTER_UP:
+                if (e.getPointerCount() <= 2) endScroll();
                 if (twoFingerMode && e.getPointerCount() <= 2) {
                     if (!twoFingerMoved) {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
@@ -503,8 +570,13 @@ final class DesktopView extends GLSurfaceView {
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
+                endScroll();
                 main.removeCallbacks(longPressRunnable);
                 if (dragging) {
+                    if (action == MotionEvent.ACTION_UP && mapToFb(e.getX(), e.getY(), pt)) {
+                        cursorX = pt[0];
+                        cursorY = pt[1];
+                    }
                     emitPointer(0);
                 } else if (!twoFingerMode && !longPressTriggered && action == MotionEvent.ACTION_UP) {
                     sendClickAtCursor(1);
@@ -558,10 +630,10 @@ final class DesktopView extends GLSurfaceView {
                     float dy = cy - lastY;
                     lastX = cx;
                     lastY = cy;
-                    if (Math.hypot(dx, dy) > 2f) twoFingerMoved = true;
                     handleTwoFingerScroll(dx, dy);
                     return true;
                 }
+                if (twoFingerMode) return true;
                 int idx = e.findPointerIndex(primaryId);
                 if (idx < 0) return true;
                 float px = e.getX(idx), py = e.getY(idx);
@@ -579,6 +651,7 @@ final class DesktopView extends GLSurfaceView {
                 return true;
 
             case MotionEvent.ACTION_POINTER_UP:
+                if (e.getPointerCount() <= 2) endScroll();
                 if (twoFingerMode && !twoFingerMoved && e.getPointerCount() <= 2) {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     sendClickAtCursor(4);
@@ -588,6 +661,7 @@ final class DesktopView extends GLSurfaceView {
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
+                endScroll();
                 if (doubleTapDragging) {
                     emitPointer(0);
                     doubleTapDragging = false;
@@ -603,10 +677,28 @@ final class DesktopView extends GLSurfaceView {
         return true;
     }
 
+    private void endScroll() {
+        if (smoothScrolling && target != null) target.onScroll(0f, 0f, true);
+        smoothScrolling = false;
+    }
+
     private void handleTwoFingerScroll(float dx, float dy) {
         final float stepPx = 28f;
         scrollAccumY += dy;
         scrollAccumX += dx;
+        // Threshold the cumulative displacement, not individual MOVE packets.
+        // Slow two-finger gestures must not turn into a right-click on lift.
+        if (!twoFingerMoved) {
+            if (Math.hypot(scrollAccumX, scrollAccumY) < touchSlop * 0.5f) return;
+            twoFingerMoved = true;
+        }
+        // Mutter uses 10 axis units per emulated wheel notch.
+        if (target != null && target.onScroll(-scrollAccumX * 10f / stepPx,
+                -scrollAccumY * 10f / stepPx, false)) {
+            smoothScrolling = true;
+            scrollAccumX = scrollAccumY = 0f;
+            return;
+        }
         while (scrollAccumY >= stepPx) {
             sendWheelStep(8);
             scrollAccumY -= stepPx;
@@ -701,16 +793,6 @@ final class DesktopView extends GLSurfaceView {
         @Override
         public void onSurfaceChanged(GL10 gl, int width, int height) {
             GLES30.glViewport(0, 0, width, height);
-            synchronized (fbLock) {
-                viewW = Math.max(1, width);
-                viewH = Math.max(1, height);
-                recomputeLayoutLocked(viewW, viewH);
-            }
-            if (target != null) {
-                main.post(() -> {
-                    if (target != null) target.onSurfaceSizeChanged(width, height);
-                });
-            }
         }
 
         @Override
@@ -755,6 +837,7 @@ final class DesktopView extends GLSurfaceView {
                 cHotX = cursorHotX;
                 cHotY = cursorHotY;
                 cFmt = cursorFormat;
+                renderedCursorRevision = cursorRevision;
                 cx = cursorX;
                 cy = cursorY;
                 boolean canDraw = (w > 1 && h > 1 && dr > dl && db > dt);
@@ -784,6 +867,7 @@ final class DesktopView extends GLSurfaceView {
                 dirtyCopy.set(0, 0, w, h);
             }
 
+            boolean uploaded = false;
             if (!dirtyCopy.isEmpty()) {
                 int ux = dirtyCopy.left;
                 int uy = dirtyCopy.top;
@@ -798,6 +882,7 @@ final class DesktopView extends GLSurfaceView {
                         slice.position(pos);
                         GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, ux, uy, uw, uh,
                                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, slice);
+                        uploaded = true;
                     }
                 } else if (rfbArr != null && rfbBuf != null) {
                     int pos = uy * w + ux;
@@ -805,6 +890,7 @@ final class DesktopView extends GLSurfaceView {
                         rfbBuf.position(pos);
                         GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, ux, uy, uw, uh,
                                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, rfbBuf);
+                        uploaded = true;
                     }
                 }
                 GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
@@ -815,6 +901,11 @@ final class DesktopView extends GLSurfaceView {
             GLES30.glUniform1f(uSwapRB, fmt == 0 ? 1.0f : 0.0f);
             GLES30.glUniform1f(uForceOpaque, 1.0f);
             drawQuad(dl, dt, dr, db, vw, vh);
+
+            // Count actual desktop draws, excluding cursor-only redraws and
+            // merged notifications that never reached the GLES renderer.
+            Runnable listener = onDesktopDraw;
+            if (uploaded && listener != null) listener.run();
 
             // Upload cursor bitmap if changed
             if (cDirty && cBytesCopy != null) {
@@ -832,7 +923,7 @@ final class DesktopView extends GLSurfaceView {
                         GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, cursorUploadBuf);
             }
 
-            // Draw 120 Hz zero-latency GPU cursor sprite on top (with anti-giant-cursor cap)
+            // Draw the GPU cursor sprite on top (with anti-giant-cursor cap)
             if (cVis) {
                 float scale = (dr - dl) / (float) w;
                 // Cap abnormally large drag/HiDPI cursor textures so grabbing a window never turns giant

@@ -213,7 +213,11 @@ static bool ensure_shm(uint32_t w, uint32_t h, uint32_t fmt) {
             return false;
         }
     }
-    if (ftruncate(g_state.shm_fd, (off_t)needed) != 0) {
+    /* Android may still be uploading the last, larger frame when a resize
+       arrives. Never truncate pages under its mapping (SIGBUS). */
+    struct stat prev;
+    if (fstat(g_state.shm_fd, &prev) != 0 ||
+        (prev.st_size < (off_t)needed && ftruncate(g_state.shm_fd, (off_t)needed) != 0)) {
         fprintf(stderr, "[uDroidBridge] ftruncate(%zu) failed: %s\n", needed, strerror(errno));
         return false;
     }
@@ -265,7 +269,12 @@ static const struct spa_pod *build_video_format_param(uint8_t *buf, size_t buf_s
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, (uint32_t)buf_size);
     struct spa_rectangle size = SPA_RECTANGLE((uint32_t)w, (uint32_t)h);
     struct spa_fraction fps_zero = SPA_FRACTION(0, 1);
-    struct spa_fraction fps_max_def = SPA_FRACTION(60, 1);
+    // Mutter throttles capture as well as the virtual monitor. A 120 Hz
+    // ceiling leaves room for readback jitter on the verified GPU path.
+    // No repaint is requested for an unchanged desktop.
+    const char *gpu_session = getenv("UDROID_GPU_SESSION");
+    int ceiling = gpu_session && strcmp(gpu_session, "1") == 0 ? 120 : 60;
+    struct spa_fraction fps_max_def = SPA_FRACTION(ceiling, 1);
     struct spa_fraction fps_max_min = SPA_FRACTION(1, 1);
     struct spa_fraction fps_max_max = SPA_FRACTION(120, 1);
 
@@ -299,6 +308,8 @@ static void on_stream_param_changed(void *userdata, uint32_t id, const struct sp
     uint32_t w = info.size.width;
     uint32_t h = info.size.height;
     uint32_t fmt = spa_fmt_to_udroid(info.format);
+    fprintf(stderr, "[uDroidBridge] Virtual display %ux%u rate=%u/%u\n",
+            w, h, info.max_framerate.num, info.max_framerate.denom);
 
     pthread_mutex_lock(&g_state.shm_lock);
     ensure_shm(w, h, fmt);
@@ -346,34 +357,7 @@ static void on_stream_param_changed(void *userdata, uint32_t id, const struct sp
     pw_stream_update_params(g_state.pw_stream, params, n_params);
 }
 
-static void on_stream_process(void *userdata) {
-    (void)userdata;
-    struct pw_buffer *b = NULL;
-    struct pw_buffer *latest = NULL;
-    /* Drain queue and keep only the newest frame to guarantee zero frame-queue lag */
-    while ((b = pw_stream_dequeue_buffer(g_state.pw_stream)) != NULL) {
-        if (latest) pw_stream_queue_buffer(g_state.pw_stream, latest);
-        latest = b;
-    }
-    if (!latest) return;
-
-    struct spa_buffer *buf = latest->buffer;
-    if (!g_state.have_format) {
-        pw_stream_queue_buffer(g_state.pw_stream, latest);
-        return;
-    }
-
-    pthread_mutex_lock(&g_state.shm_lock);
-    if (!g_state.shm_mem) {
-        pthread_mutex_unlock(&g_state.shm_lock);
-        pw_stream_queue_buffer(g_state.pw_stream, latest);
-        return;
-    }
-    ShmHeader *hdr = (ShmHeader *)g_state.shm_mem;
-    uint32_t w = g_state.cur_w;
-    uint32_t h = g_state.cur_h;
-
-    /* 1. Handle hardware/metadata cursor updates */
+static void update_cursor(struct spa_buffer *buf, ShmHeader *hdr) {
     struct spa_meta_cursor *mc = spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof(*mc));
     if (mc && spa_meta_cursor_is_valid(mc)) {
         bool send_cursor = false;
@@ -424,17 +408,52 @@ static void on_stream_process(void *userdata) {
             notify_client(&cpkt);
         }
     }
+}
 
-    /* 2. Handle video pixels + SPA_META_VideoDamage */
+static void on_stream_process(void *userdata) {
+    (void)userdata;
+    struct pw_buffer *b, *latest = NULL;
+    bool skipped_image = false;
+    pthread_mutex_lock(&g_state.shm_lock);
+    ShmHeader *hdr = (ShmHeader *)g_state.shm_mem;
+    uint32_t w = g_state.cur_w;
+    uint32_t h = g_state.cur_h;
+    /* Cursor metadata may be the only change. Consume it in order, then upload
+       just the most recent valid image. Damage on that image is relative to
+       its immediate predecessor, so skipping a video buffer needs a full copy. */
+    while ((b = pw_stream_dequeue_buffer(g_state.pw_stream)) != NULL) {
+        if (g_state.have_format && hdr && b->buffer) {
+            update_cursor(b->buffer, hdr);
+            struct spa_data *data = b->buffer->n_datas ? &b->buffer->datas[0] : NULL;
+            if (data && data->data && data->chunk && data->chunk->size &&
+                !(data->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+                if (latest) {
+                    skipped_image = true;
+                    pw_stream_queue_buffer(g_state.pw_stream, latest);
+                }
+                latest = b;
+                continue;
+            }
+        }
+        pw_stream_queue_buffer(g_state.pw_stream, b);
+    }
+    if (!latest) {
+        pthread_mutex_unlock(&g_state.shm_lock);
+        return;
+    }
+    struct spa_buffer *buf = latest->buffer;
+
+    /* Handle video pixels + SPA_META_VideoDamage. */
     struct spa_data *d = &buf->datas[0];
-    if (d->data && d->chunk && d->chunk->size > 0 &&
-        !(d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+    uint32_t src_stride = d->chunk->stride > 0 ? (uint32_t)d->chunk->stride : w * 4u;
+    if (w && h && src_stride >= w * 4u &&
+        (uint64_t)d->chunk->offset + (uint64_t)(h - 1) * src_stride + w * 4u <= d->maxsize) {
 
         uint32_t dx0 = w, dy0 = h, dx1 = 0, dy1 = 0;
         bool has_damage_meta = false;
 
         struct spa_meta *dmg_meta = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
-        if (dmg_meta && g_state.sent_first_frame) {
+        if (dmg_meta && g_state.sent_first_frame && !skipped_image) {
             has_damage_meta = true;
             struct spa_meta_region *r;
             spa_meta_for_each(r, dmg_meta) {
@@ -464,7 +483,6 @@ static void on_stream_process(void *userdata) {
             uint32_t dw = dx1 - dx0;
             uint32_t dh = dy1 - dy0;
             uint32_t dst_stride = w * 4u;
-            uint32_t src_stride = d->chunk->stride > 0 ? (uint32_t)d->chunk->stride : dst_stride;
             const uint8_t *src_base = (const uint8_t *)d->data + d->chunk->offset;
             uint8_t *dst_base = g_state.shm_mem + g_state.buf0_off;
 
@@ -810,18 +828,6 @@ static gboolean on_server_accept(GIOChannel *src, GIOCondition cond, gpointer da
         }
     }
     pthread_mutex_unlock(&g_state.shm_lock);
-    /* Nudge pointer to center so Mutter sends its crisp Adwaita cursor bitmap immediately */
-    if (g_state.bus && g_state.rd_path && g_state.stream_path) {
-        g_dbus_connection_call(
-            g_state.bus,
-            "org.gnome.Mutter.RemoteDesktop",
-            g_state.rd_path,
-            "org.gnome.Mutter.RemoteDesktop.Session",
-            "NotifyPointerMotionAbsolute",
-            g_variant_new("(sdd)", g_state.stream_path,
-                          (double)g_state.target_w * 0.5, (double)g_state.target_h * 0.5),
-            NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_dbus_input_done, (gpointer)"InitMotionAbs");
-    }
     fprintf(stderr, "[uDroidBridge] Android client connected\n");
     return G_SOURCE_CONTINUE;
 }

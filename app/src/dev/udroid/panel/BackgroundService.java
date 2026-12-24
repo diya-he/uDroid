@@ -37,15 +37,20 @@ public final class BackgroundService extends Service {
 
     static void stop() {
         BackgroundService s = active;
-        if (s != null) s.stopSelf();
+        if (s != null) {
+            s.stopForeground(STOP_FOREGROUND_REMOVE);
+            s.stopSelf();
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            UbuntuRuntime.stopAll();
-            stopSelf();
-            MainActivity.finishIfVisible();
+            if (!DesktopSession.installing()) DesktopSession.stop(this, null);
+            return START_NOT_STICKY;
+        }
+        if (!DesktopSession.busy()) {
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
         active = this;
@@ -80,23 +85,25 @@ public final class BackgroundService extends Service {
             nm.createNotificationChannel(ch);
         }
         PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                PendingIntent.FLAG_IMMUTABLE);
+                new Intent(this, DesktopSession.installing() ? HomeActivity.class : MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         PendingIntent stopIntent = PendingIntent.getService(this, 1,
                 new Intent(this, BackgroundService.class).setAction(ACTION_STOP),
-                PendingIntent.FLAG_IMMUTABLE);
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
         String title = (distroName != null && !distroName.isEmpty())
                 ? (distroName + " 正在运行") : getString(R.string.running_title);
 
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setContentTitle(title)
-                .setContentText(getString(R.string.running_text))
+                .setContentText(DesktopSession.installing() ? "正在准备 Ubuntu 桌面" : getString(R.string.running_text))
                 .setContentIntent(open)
-                .addAction(new Notification.Action.Builder(
-                        null, getString(R.string.action_stop), stopIntent).build())
-                .setOngoing(true)
-                .build();
+                .setOngoing(true);
+        if (!DesktopSession.installing()) {
+            builder.addAction(new Notification.Action.Builder(
+                    null, getString(R.string.action_stop), stopIntent).build());
+        }
+        return builder.build();
     }
 }

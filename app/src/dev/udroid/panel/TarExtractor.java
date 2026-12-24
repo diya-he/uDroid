@@ -5,8 +5,6 @@ package dev.udroid.panel;
 import android.system.ErrnoException;
 import android.system.Os;
 
-import org.tukaani.xz.XZInputStream;
-
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -17,7 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Pure-Java streaming archive extractor supporting .tar.gz and .tar.xz rootfs images,
+ * Pure-Java streaming archive extractor for Ubuntu Base .tar.gz images,
  * with POSIX permissions, symlinks, PAX/GNU long paths, and hardlink-to-symlink conversion
  * for rootless Android SELinux filesystems.
  */
@@ -36,9 +34,8 @@ final class TarExtractor {
         byte[] hdr = new byte[512];
         byte[] copyBuf = new byte[65536];
 
-        boolean isXz = archive.getName().endsWith(".xz");
         try (InputStream raw = new BufferedInputStream(new FileInputStream(archive), 131072);
-             InputStream decomp = isXz ? new XZInputStream(raw) : new GZIPInputStream(raw, 65536)) {
+             InputStream decomp = new GZIPInputStream(raw, 65536)) {
 
             String gnuLongName = null;
             String gnuLongLink = null;

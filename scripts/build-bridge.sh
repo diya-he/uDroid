@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SRC="$ROOT_DIR/bridge/udroid_bridge.c"
 OUT="$ROOT_DIR/app/assets/udroid-bridge-arm64"
-SYS="/tmp/udroid-sysroot"
+SYS="${UDROID_SYSROOT:-$ROOT_DIR/build/bridge-sysroot}"
 STUBS="$SYS/stubs"
 
 mkdir -p "$SYS/debs" "$STUBS" "$(dirname "$OUT")"
@@ -97,3 +97,7 @@ SUDO_OUT="$ROOT_DIR/app/assets/udroid-sudo-arm64"
 aarch64-linux-gnu-gcc -O2 -Wall -Wextra "$SUDO_SRC" -o "$SUDO_OUT"
 aarch64-linux-gnu-strip "$SUDO_OUT"
 ls -la "$SUDO_OUT"
+
+# Single-view readback for the Ubuntu 26.04 GNOME compositor.
+aarch64-linux-gnu-gcc -O3 -Wall -Wextra -Werror -fPIC -shared -s -Wl,-z,relro,-z,now \
+  "$ROOT_DIR/bridge/udroid_capture.c" -o "$ROOT_DIR/app/assets/gpu/libudroid_capture.so" -ldl

@@ -80,8 +80,17 @@ final class DirectBridgeClient {
     private final Object ptrLock = new Object();
     private int lastButtonBits = 0;
     private int lastSentX = -1, lastSentY = -1;
-    private boolean moveQueued;
-    private int pendingMoveX, pendingMoveY;
+    private Motion queuedMotion;
+
+    private final class Motion implements Runnable {
+        int x, y;
+        @Override public void run() {
+            synchronized (ptrLock) {
+                if (queuedMotion == this) queuedMotion = null;
+            }
+            writePacket(C2S_POINTER_ABS, x * 16, y * 16, 0, 0, 0);
+        }
+    }
 
     DirectBridgeClient(String host, int port, File shmFile, Listener listener) {
         this.host = host;
@@ -137,26 +146,20 @@ final class DirectBridgeClient {
             if (btnBits == prevBtns && wheelBits == 0) {
                 // Pure hover/drag motion: coalesce rapid moves so input never lags behind
                 if (!moved) return;
-                pendingMoveX = cx;
-                pendingMoveY = cy;
-                if (moveQueued) return;
-                moveQueued = true;
-                enqueueTx(() -> {
-                    int mx, my;
-                    synchronized (ptrLock) {
-                        moveQueued = false;
-                        mx = pendingMoveX;
-                        my = pendingMoveY;
-                        lastSentX = mx;
-                        lastSentY = my;
-                    }
-                    writePacket(C2S_POINTER_ABS, mx * 16, my * 16, 0, 0, 0);
-                });
+                lastSentX = cx;
+                lastSentY = cy;
+                if (queuedMotion == null) {
+                    queuedMotion = new Motion();
+                    enqueueTx(queuedMotion);
+                }
+                queuedMotion.x = cx;
+                queuedMotion.y = cy;
                 return;
             }
             // Button or wheel transition: flush exact position first, then emit exact button/wheel
             lastButtonBits = btnBits;
-            moveQueued = false;
+            // Seal this move. A later drag cannot rewrite a queued pre-click position.
+            queuedMotion = null;
             lastSentX = cx;
             lastSentY = cy;
         }
@@ -188,6 +191,18 @@ final class DirectBridgeClient {
         }
         if ((wheelBits & 64) != 0) {
             enqueueTx(() -> writePacket(C2S_POINTER_AXIS, 1, 1, 0, 0, 0)); // scroll right
+        }
+    }
+
+    // Mutter NotifyPointerAxis accepts fractional deltas and an explicit end event.
+    void sendScroll(float dx, float dy, boolean finish) {
+        if (!connected) return;
+        int x = Math.round(dx * 16f);
+        int y = Math.round(dy * 16f);
+        if (!finish && x == 0 && y == 0) return;
+        synchronized (ptrLock) {
+            queuedMotion = null;
+            enqueueTx(() -> writePacket(C2S_POINTER_AXIS, 0, 0, x, y, finish ? 5 : 4));
         }
     }
 
@@ -278,7 +293,12 @@ final class DirectBridgeClient {
                             fbH = hh;
                             if (!notifiedConnected) {
                                 notifiedConnected = true;
+                                // Mutter has no usable virtual coordinates before the
+                                // first frame. Prime the pointer after its creation.
+                                sendPointer(w / 2, hh / 2, 0);
+                                listener.onShmFrameDirty(shmMap, SHM_HEADER_SIZE, w, hh, fmt, 0, 0, w, hh);
                                 listener.onConnected(w, hh);
+                                continue;
                             }
                             listener.onShmFrameDirty(shmMap, SHM_HEADER_SIZE, w, hh, fmt, dx, dy, dw, dh);
                         }

@@ -12,10 +12,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 
-/**
- * Multi-distro on-device installer supporting Ubuntu (GNOME), Debian (GNOME),
- * Fedora (GNOME), Kali (XFCE4), and Alpine (XFCE4) directly from mirror repositories.
- */
+/** Installs the Ubuntu 26.04 ARM64 desktop into private application storage. */
 final class UbuntuInstaller {
     interface Callback {
         void onPhase(String title, int percent);
@@ -34,10 +31,9 @@ final class UbuntuInstaller {
 
             cb.onPhase("正在从 " + DistroCatalog.mirrorDisplayName(mirror) + " 解析镜像地址...", 2);
             String url = DistroCatalog.resolveRootfsUrl(distro, mirror);
-            String ext = url.endsWith(".tar.xz") ? ".tar.xz" : ".tar.gz";
-            File archive = new File(base, "rootfs" + ext);
+            File archive = new File(base, "rootfs.tar.gz");
 
-            if (archive.exists() && archive.length() > 3_000_000L) {
+            if (archive.isFile() && validArchive(archive)) {
                 cb.onPhase("复用本地已下载镜像...", 16);
                 cb.onLog("Reusing cached archive: " + archive.getName());
             } else {
@@ -65,25 +61,7 @@ final class UbuntuInstaller {
             if (!guestTmp.exists()) guestTmp.mkdirs();
             try { android.system.Os.chmod(guestTmp.getPath(), 01777); } catch (Throwable ignored) {}
 
-            switch (distro.family) {
-                case UBUNTU:
-                    provisionUbuntu(context, distro, mirror, cb);
-                    break;
-                case DEBIAN:
-                    provisionDebian(context, distro, mirror, cb);
-                    break;
-                case KALI:
-                    provisionKali(context, distro, mirror, cb);
-                    break;
-                case FEDORA:
-                    provisionFedora(context, distro, mirror, cb);
-                    break;
-                case ALPINE:
-                    provisionAlpine(context, distro, mirror, cb);
-                    break;
-                default:
-                    throw new IOException("Unsupported distro family: " + distro.family);
-            }
+            provisionUbuntu(context, distro, mirror, cb);
 
             UbuntuRuntime.installSessionScript(context, distro.id);
             UbuntuRuntime.writeFileQuiet(UbuntuRuntime.installedMarker(context, distro.id),
@@ -91,8 +69,10 @@ final class UbuntuInstaller {
             archive.delete();
 
             cb.onPhase(distro.name + " 完整桌面安装完成！", 100);
+            NetworkBridge.stop(context);
             cb.onDone();
         } catch (Throwable e) {
+            NetworkBridge.stop(context);
             cb.onError(e.getMessage() != null ? e.getMessage() : e.toString());
         }
     }
@@ -125,7 +105,7 @@ final class UbuntuInstaller {
                 "apt-get install -y --no-install-recommends ca-certificates locales sudo dbus-x11 "
                         + "x11-xserver-utils x11-xkb-utils x11-utils xauth xkb-data xfonts-base "
                         + "tigervnc-standalone-server tigervnc-tools pulseaudio pipewire pipewire-bin wireplumber "
-                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 mesa-utils xclip wl-clipboard "
+                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 mesa-utils libvulkan1 libegl1 libgles2 xclip wl-clipboard "
                         + "ibus ibus-libpinyin ibus-gtk3 ibus-gtk4 "
                         + "fonts-noto-cjk fonts-noto-color-emoji fonts-ubuntu", cb);
 
@@ -140,16 +120,17 @@ final class UbuntuInstaller {
                         + "xdg-desktop-portal xdg-desktop-portal-gtk gnupg gpg "
                         + "yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon yaru-theme-sound "
                         + "language-pack-zh-hans language-pack-gnome-zh-hans "
-                        + "ubuntu-wallpapers curl wget git nano vim python3 htop; "
+                        + "ubuntu-wallpapers curl wget git nano vim python3 htop || exit 1; "
                         + "apt-get install -y --no-install-recommends mutter-dev-bin 2>/dev/null || true; "
                         + "dpkg --configure -a",
                 cb);
 
         cb.onPhase("正在安装 Chromium (Chrome 内核) 与 VS Code...", 82);
+        UbuntuRuntime.installAssetBinary(c, "xtradeb.asc", new File(rootfs, "etc/apt/keyrings/udroid-xtradeb.asc"), 0644);
         String appsCmd = "set -e\n"
                 + "# 1. Non-snap ARM64 Chromium (Chrome engine) via xtradeb PPA\n"
                 + "mkdir -p /etc/apt/keyrings /etc/chromium.d\n"
-                + "echo 'deb [trusted=yes] https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu " + suite + " main' > /etc/apt/sources.list.d/xtradeb-chromium.list\n"
+                + "echo 'deb [signed-by=/etc/apt/keyrings/udroid-xtradeb.asc] https://ppa.launchpadcontent.net/xtradeb/apps/ubuntu " + suite + " main' > /etc/apt/sources.list.d/xtradeb-chromium.list\n"
                 + "apt-get update && apt-get install -y --no-install-recommends chromium chromium-l10n || true\n"
                 + "# 2. Official Microsoft VS Code ARM64\n"
                 + "curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-arm64' -o /tmp/vscode-arm64.deb && (\n"
@@ -172,88 +153,24 @@ final class UbuntuInstaller {
                         + "apt-get clean", cb);
     }
 
-    private static void provisionDebian(Context c, DistroCatalog.Distro d, String mirror, Callback cb) throws IOException {
-        File rootfs = UbuntuRuntime.rootfsDir(c, d.id);
-        String host = DistroCatalog.MIRROR_USTC.equals(mirror) ? "mirrors.ustc.edu.cn"
-                : DistroCatalog.MIRROR_OFFICIAL.equals(mirror) ? "deb.debian.org"
-                : "mirrors.tuna.tsinghua.edu.cn";
-        String list = "deb http://" + host + "/debian " + d.releaseCodename + " main contrib non-free non-free-firmware\n"
-                + "deb http://" + host + "/debian " + d.releaseCodename + "-updates main contrib non-free non-free-firmware\n";
-        UbuntuRuntime.writeFileQuiet(new File(rootfs, "etc/apt/sources.list"), list, 0644);
-        UbuntuRuntime.writeFileQuiet(new File(rootfs, "etc/apt/apt.conf.d/99udroid"),
-                "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\n", 0644);
-
-        cb.onPhase("正在更新 Debian 软件源...", 42);
-        runChecked(c, d.id, "apt-get update", cb);
-
-        cb.onPhase("正在安装 Debian 13 完整 GNOME 桌面、Chromium 与 VS Code...", 62);
-        runChecked(c, d.id,
-                "apt-get install -y --no-install-recommends ca-certificates locales sudo dbus-x11 "
-                        + "tigervnc-standalone-server tigervnc-tools x11-xserver-utils x11-xkb-utils "
-                        + "xkb-data xfonts-base pulseaudio pipewire pipewire-bin wireplumber "
-                        + "weston xwayland libgl1-mesa-dri libglx-mesa0 "
-                        + "gnome-core gnome-shell gnome-settings-daemon gnome-control-center nautilus "
-                        + "gnome-terminal gnome-text-editor fonts-noto-cjk xclip wl-clipboard "
-                        + "ibus ibus-libpinyin ibus-gtk3 ibus-gtk4 chromium chromium-l10n curl git vim python3; "
-                        + "curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-arm64' -o /tmp/vscode-arm64.deb && ("
-                        + "apt-get install -y --no-install-recommends /tmp/vscode-arm64.deb || apt-get install -f -y --no-install-recommends; rm -f /tmp/vscode-arm64.deb) || true", cb);
-
-        cb.onPhase("正在配置中文语言环境...", 92);
-        runChecked(c, d.id,
-                "sed -i 's/^# *zh_CN.UTF-8/zh_CN.UTF-8/' /etc/locale.gen; "
-                        + "sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen; "
-                        + "locale-gen; apt-get clean", cb);
-    }
-
-    private static void provisionKali(Context c, DistroCatalog.Distro d, String mirror, Callback cb) throws IOException {
-        File rootfs = UbuntuRuntime.rootfsDir(c, d.id);
-        String host = DistroCatalog.MIRROR_USTC.equals(mirror) ? "mirrors.ustc.edu.cn"
-                : DistroCatalog.MIRROR_OFFICIAL.equals(mirror) ? "http.kali.org"
-                : "mirrors.tuna.tsinghua.edu.cn";
-        String list = "deb http://" + host + "/kali kali-rolling main contrib non-free non-free-firmware\n";
-        UbuntuRuntime.writeFileQuiet(new File(rootfs, "etc/apt/sources.list"), list, 0644);
-        UbuntuRuntime.writeFileQuiet(new File(rootfs, "etc/apt/apt.conf.d/99udroid"),
-                "APT::Sandbox::User \"root\";\nAcquire::Retries \"3\";\n", 0644);
-
-        cb.onPhase("正在更新 Kali 软件源...", 42);
-        runChecked(c, d.id, "apt-get update", cb);
-
-        cb.onPhase("正在安装 Kali 完整 XFCE4 桌面...", 64);
-        runChecked(c, d.id,
-                "apt-get install -y --no-install-recommends ca-certificates locales sudo dbus-x11 "
-                        + "tigervnc-standalone-server x11-xserver-utils x11-xkb-utils pulseaudio "
-                        + "kali-desktop-xfce xfce4-terminal fonts-noto-cjk xclip curl git vim python3 && apt-get clean", cb);
-    }
-
-    private static void provisionFedora(Context c, DistroCatalog.Distro d, String mirror, Callback cb) throws IOException {
-        cb.onPhase("正在安装 Fedora Workstation 完整 GNOME 桌面...", 55);
-        runChecked(c, d.id,
-                "dnf -y install --setopt=install_weak_deps=False "
-                        + "tigervnc-server dbus-x11 weston xorg-x11-server-Xwayland mesa-dri-drivers "
-                        + "gnome-shell gnome-session gnome-settings-daemon gnome-control-center "
-                        + "nautilus gnome-terminal gnome-text-editor pulseaudio pulseaudio-utils "
-                        + "google-noto-sans-cjk-ttc-fonts xclip git vim python3 && dnf clean all", cb);
-    }
-
-    private static void provisionAlpine(Context c, DistroCatalog.Distro d, String mirror, Callback cb) throws IOException {
-        File rootfs = UbuntuRuntime.rootfsDir(c, d.id);
-        String host = DistroCatalog.MIRROR_USTC.equals(mirror) ? "mirrors.ustc.edu.cn"
-                : DistroCatalog.MIRROR_OFFICIAL.equals(mirror) ? "dl-cdn.alpinelinux.org"
-                : "mirrors.tuna.tsinghua.edu.cn";
-        String repos = "http://" + host + "/alpine/latest-stable/main\n"
-                + "http://" + host + "/alpine/latest-stable/community\n";
-        UbuntuRuntime.writeFileQuiet(new File(rootfs, "etc/apk/repositories"), repos, 0644);
-
-        cb.onPhase("正在安装 Alpine 完整 XFCE4 桌面...", 55);
-        runChecked(c, d.id,
-                "apk update && apk add --no-cache bash dbus dbus-x11 tigervnc xfce4 xfce4-terminal "
-                        + "xfce4-screenshooter mousepad thunar pulseaudio pulseaudio-utils "
-                        + "font-noto-cjk xclip curl git vim python3", cb);
-    }
-
     private static void runChecked(Context c, String distroId, String cmd, Callback cb) throws IOException {
         int rc = UbuntuRuntime.runInRootfs(c, distroId, cmd, true, cb::onLog);
         if (rc != 0) throw new IOException("Command exited with code " + rc);
+    }
+
+    // Ubuntu publishes this value in the release directory's SHA256SUMS.
+    private static boolean validArchive(File archive) throws IOException {
+        try (InputStream in = new java.io.FileInputStream(archive)) {
+            java.security.MessageDigest hash = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] chunk = new byte[65536];
+            int n;
+            while ((n = in.read(chunk)) != -1) hash.update(chunk, 0, n);
+            StringBuilder hex = new StringBuilder();
+            for (byte v : hash.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", v & 255));
+            return hex.toString().equals("5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
     }
 
     private interface DownloadProgress {
@@ -287,6 +204,7 @@ final class UbuntuInstaller {
         } finally {
             conn.disconnect();
         }
+        if (!validArchive(tmp)) throw new IOException("Ubuntu 镜像 SHA-256 校验失败，请更换镜像源");
         if (dst.exists()) dst.delete();
         if (!tmp.renameTo(dst)) throw new IOException("Failed to rename downloaded file");
     }

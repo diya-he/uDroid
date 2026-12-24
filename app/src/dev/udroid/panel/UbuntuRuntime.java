@@ -22,7 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Multi-distro rootless ARM64 Linux runtime backed by chroot-ng (libchrootng.so):
+ * Rootless Ubuntu 26.04 ARM64 runtime backed by chroot-ng (libchrootng.so):
  * seccomp RET_TRAP -> SIGSYS + optional AoT svc rewriting (-R), zero ptrace, zero root, zero AVF.
  */
 final class UbuntuRuntime {
@@ -35,14 +35,14 @@ final class UbuntuRuntime {
     static final String PREF_SCALE = "display_scale";
     static final String PREF_TRACKPAD = "trackpad_mode";
     static final String PREF_MIRROR = "mirror_id";
-    static final String PREF_DESKTOP_PREFIX = "desktop_env_";
 
     interface LogSink {
         void onLogLine(String line);
     }
 
     private static final Object LOCK = new Object();
-    private static Process sessionProcess;
+    private static volatile Process sessionProcess;
+    private static volatile GpuBridge sessionGpu;
     private static volatile String activeDistroId;
     private static volatile boolean activeUsesDirectBridge;
     private static final ArrayDeque<String> LOG_RING = new ArrayDeque<>(300);
@@ -51,22 +51,9 @@ final class UbuntuRuntime {
     private UbuntuRuntime() {}
 
     static File distrosRoot(Context c) {
-        migrateLegacyIfNeeded(c);
         File d = new File(c.getFilesDir(), "distros");
         if (!d.exists()) d.mkdirs();
         return d;
-    }
-
-    private static synchronized void migrateLegacyIfNeeded(Context c) {
-        File legacy = new File(c.getFilesDir(), "ubuntu");
-        if (legacy.exists() && new File(legacy, "rootfs").exists()) {
-            File targetParent = new File(c.getFilesDir(), "distros");
-            if (!targetParent.exists()) targetParent.mkdirs();
-            File target = new File(targetParent, "ubuntu-24.04");
-            if (!target.exists()) {
-                legacy.renameTo(target);
-            }
-        }
     }
 
     static File distroDir(Context c, String distroId) {
@@ -99,16 +86,13 @@ final class UbuntuRuntime {
 
     static boolean isInstalled(Context c, String distroId) {
         File root = rootfsDir(c, distroId);
-        if (!installedMarker(c, distroId).exists()) return false;
+        if (!DistroCatalog.UBUNTU.id.equals(distroId) || !installedMarker(c, distroId).exists()) return false;
         boolean hasShell = new File(root, "bin/bash").exists() || new File(root, "bin/sh").exists();
-        boolean hasDisplay = new File(root, "usr/bin/gnome-shell").exists()
-                || new File(root, "usr/bin/Xtigervnc").exists()
-                || new File(root, "usr/bin/Xvnc").exists();
+        boolean hasDisplay = new File(root, "usr/bin/gnome-shell").exists();
         return hasShell && hasDisplay;
     }
 
     static boolean shouldUseDirectBridge(Context c, String distroId) {
-        if (!"gnome".equals(preferredDesktop(c, distroId))) return false;
         File root = rootfsDir(c, distroId);
         return new File(root, "usr/bin/gnome-shell").exists()
                 && new File(root, "usr/bin/pipewire").exists()
@@ -119,31 +103,17 @@ final class UbuntuRuntime {
         return activeUsesDirectBridge;
     }
 
+    static String gpuStatus() {
+        GpuBridge gpu = sessionGpu;
+        return gpu == null ? "软件渲染 · llvmpipe" : gpu.status();
+    }
+
     static File shmFile(Context c, String distroId) {
         return new File(rootfsDir(c, distroId), SHM_REL_PATH);
     }
 
     static String activeDistroId() {
         return isDesktopRunning() ? activeDistroId : null;
-    }
-
-    static String preferredDesktop(Context c, String distroId) {
-        DistroCatalog.Distro d = DistroCatalog.byId(distroId);
-        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(PREF_DESKTOP_PREFIX + distroId, d.defaultDesktop);
-    }
-
-    static void setPreferredDesktop(Context c, String distroId, String de) {
-        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString(PREF_DESKTOP_PREFIX + distroId, de).apply();
-    }
-
-    static boolean hasGnome(Context c, String distroId) {
-        return new File(rootfsDir(c, distroId), "usr/bin/gnome-shell").exists();
-    }
-
-    static boolean hasXfce(Context c, String distroId) {
-        return new File(rootfsDir(c, distroId), "usr/bin/startxfce4").exists();
     }
 
     static long estimateInstalledBytes(Context c, String distroId) {
@@ -171,9 +141,7 @@ final class UbuntuRuntime {
     }
 
     static void deleteDistro(Context c, String distroId) {
-        if (distroId.equals(activeDistroId)) {
-            stopAll();
-        }
+        if (DesktopSession.busy() || !DistroCatalog.UBUNTU.id.equals(distroId)) return;
         deleteRecursive(distroDir(c, distroId));
     }
 
@@ -242,9 +210,12 @@ final class UbuntuRuntime {
     }
 
     static boolean isDesktopRunning() {
-        synchronized (LOCK) {
-            return sessionProcess != null && sessionProcess.isAlive();
-        }
+        Process p = sessionProcess;
+        return p != null && p.isAlive();
+    }
+
+    static boolean ownsSession(Process p) {
+        return sessionProcess == p;
     }
 
     static void writeResolvConf(Context c, String distroId) {
@@ -321,13 +292,18 @@ final class UbuntuRuntime {
     /** Ensures Chromium & VS Code have rootless sandbox/GPU/Wayland flags configured for both fresh and existing installs. */
     private static void configureDesktopApps(Context c, String distroId) {
         File root = rootfsDir(c, distroId);
+        String angle = "if [ -n \"$WAYLAND_DISPLAY\" ] && [ \"$VN_DEBUG\" = vtest ] "
+                + "&& [ -S /opt/udroid/gpu/vtest.sock ]; then\n"
+                + "  UDROID_GL_FLAGS='--use-gl=angle --use-angle=vulkan --use-cmd-decoder=passthrough'\n"
+                + "fi\n";
         File chromDir = new File(root, "etc/chromium.d");
         if (chromDir.isDirectory()) {
-            String flags = "# Managed by uDroid: smooth software rasterization + Wayland IME + rootless chroot-ng flags\n"
+            String flags = "# Managed by uDroid: use ANGLE only in a Venus Wayland session\n"
+                    + "UDROID_GL_FLAGS='--disable-gpu --disable-gpu-rasterization'\n" + angle
                     + "OZONE_FLAG=\"--ozone-platform-hint=auto\"\n"
                     + "if [ -n \"$WAYLAND_DISPLAY\" ]; then OZONE_FLAG=\"--ozone-platform=wayland\"; fi\n"
                     + "export CHROMIUM_FLAGS=\"$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage "
-                    + "--disable-gpu --disable-gpu-rasterization --enable-wayland-ime "
+                    + "$UDROID_GL_FLAGS --enable-wayland-ime "
                     + "--password-store=basic --lang=zh-CN $OZONE_FLAG\"\n";
             writeFileQuiet(new File(chromDir, "99-udroid"), flags, 0644);
         }
@@ -337,12 +313,13 @@ final class UbuntuRuntime {
         }
         if (new File(root, "usr/share/code/code").exists()) {
             String codeLauncher = "#!/bin/sh\n"
+                    + "UDROID_GL_FLAGS=--disable-gpu\n" + angle
                     + "OZONE_FLAG=\"--ozone-platform-hint=auto\"\n"
                     + "if [ -n \"$WAYLAND_DISPLAY\" ]; then\n"
                     + "  OZONE_FLAG=\"--ozone-platform=wayland\"\n"
                     + "  unset DISPLAY\n"
                     + "fi\n"
-                    + "exec /usr/share/code/code --no-sandbox --disable-gpu --disable-dev-shm-usage "
+                    + "exec /usr/share/code/code --no-sandbox $UDROID_GL_FLAGS --disable-dev-shm-usage "
                     + "--enable-wayland-ime $OZONE_FLAG \"$@\"\n";
             writeFileQuiet(new File(root, "usr/local/bin/udroid-code"), codeLauncher, 0755);
             writeFileQuiet(new File(root, "usr/local/bin/code"), codeLauncher, 0755);
@@ -375,7 +352,7 @@ final class UbuntuRuntime {
         }
     }
 
-    private static void installAssetBinary(Context c, String assetName, File dst, int mode) {
+    static void installAssetBinary(Context c, String assetName, File dst, int mode) {
         try (java.io.InputStream in = c.getAssets().open(assetName)) {
             File p = dst.getParentFile();
             if (p != null && !p.exists()) p.mkdirs();
@@ -386,20 +363,21 @@ final class UbuntuRuntime {
                 while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
             }
             Os.chmod(tmp.getPath(), mode);
-            if (dst.exists()) dst.delete();
-            tmp.renameTo(dst);
-            Os.chmod(dst.getPath(), mode);
+            Os.rename(tmp.getPath(), dst.getPath());
         } catch (Throwable e) {
             Log.w(UdroidApp.TAG, "installAssetBinary skipped (" + assetName + "): " + e.getMessage());
         }
     }
 
     static void installSessionScript(Context c, String distroId) {
-        DistroCatalog.Distro d = DistroCatalog.byId(distroId);
+        DistroCatalog.Distro d = DistroCatalog.UBUNTU;
         File bin = new File(rootfsDir(c, distroId), "usr/local/bin");
         if (!bin.exists()) bin.mkdirs();
         installGnomeFixExtension(c, distroId);
         configureDesktopApps(c, distroId);
+        if (GpuBridge.supported(distroId)) {
+            installAssetBinary(c, "gpu/udroid-gpu", new File(bin, "udroid-gpu"), 0755);
+        }
         installAssetBinary(c, "udroid-bridge-arm64", new File(bin, "udroid-bridge"), 0755);
         installAssetBinary(c, "udroid-sudo-arm64", new File(bin, "sudo"), 06755);
         String shellBang = new File(rootfsDir(c, distroId), "bin/bash").exists() ? "#!/bin/bash" : "#!/bin/sh";
@@ -417,7 +395,7 @@ final class UbuntuRuntime {
                 + "  gsettings set org.gnome.desktop.interface font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface document-font-name 'Noto Sans CJK SC 11' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.interface monospace-font-name 'Ubuntu Mono 12' 2>/dev/null || true\n"
-                + "  gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true\n"
+                + "  if [ \"$UDROID_GPU_SESSION\" != 1 ]; then gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true; fi\n"
                 + "  gsettings set org.gnome.mutter check-alive-timeout 60000 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.wm.preferences button-layout 'appmenu:minimize,maximize,close' 2>/dev/null || true\n"
                 + "  gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true\n"
@@ -452,23 +430,34 @@ final class UbuntuRuntime {
                 + "  if command -v pipewire >/dev/null 2>&1; then\n"
                 + "    rm -f \"$XDG_RUNTIME_DIR/pipewire-0\" \"$XDG_RUNTIME_DIR/pipewire-0-manager\" 2>/dev/null || true\n"
                 + "    pipewire >/tmp/pipewire.log 2>&1 &\n"
+                + "    PW_PID=$!\n"
                 + "    p=0; while [ \"$p\" -lt 40 ]; do [ -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && break; sleep 0.05; p=$((p + 1)); done\n"
                 + "    sleep 0.1\n"
                 + "    if command -v wireplumber >/dev/null 2>&1; then\n"
                 + "      wireplumber >/tmp/wireplumber.log 2>&1 &\n"
+                + "      WP_PID=$!\n"
                 + "      sleep 0.2\n"
                 + "    fi\n"
                 + "  fi\n"
-                + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then\n"
-                + "    gnome-shell --headless \"$UDROID_SHELL_MODE\" &\n"
+                + "  set -- --headless\n"
+                + "  if [ -n \"$UDROID_SHELL_MODE\" ]; then set -- \"$@\" \"$UDROID_SHELL_MODE\"; fi\n"
+                + "  if [ \"$UDROID_GPU_SESSION\" = 1 ] && [ -r /opt/udroid/gpu/libudroid_capture.so ]; then\n"
+                + "    LD_PRELOAD=/opt/udroid/gpu/libudroid_capture.so gnome-shell \"$@\" &\n"
                 + "  else\n"
-                + "    gnome-shell --headless &\n"
+                + "    gnome-shell \"$@\" &\n"
                 + "  fi\n"
                 + "  GS_PID=$!\n"
+                + "  if [ \"$UDROID_GPU_SESSION\" = 1 ]; then rm -f /tmp/.udroid_fb; fi\n"
                 + "  /usr/local/bin/udroid-bridge --port \"${UDROID_BRIDGE_PORT:-15902}\" --width \"${UDROID_WIDTH:-1480}\" --height \"${UDROID_HEIGHT:-924}\" --shm /tmp/.udroid_fb &\n"
                 + "  BR_PID=$!\n"
+                + "  if [ \"$UDROID_GPU_SESSION\" = 1 ] && ! udroid-gpu --first-frame \"$GS_PID\" \"$BR_PID\"; then\n"
+                + "    kill \"$BR_PID\" \"$GS_PID\" \"$WP_PID\" \"$PW_PID\" 2>/dev/null || true\n"
+                + "    sleep 0.3\n"
+                + "    kill -KILL \"$BR_PID\" \"$GS_PID\" \"$WP_PID\" \"$PW_PID\" 2>/dev/null || true\n"
+                + "    exit 75\n"
+                + "  fi\n"
                 + "  wait \"$GS_PID\"\n"
-                + "  kill \"$BR_PID\" 2>/dev/null || true\n"
+                + "  kill \"$BR_PID\" \"$WP_PID\" \"$PW_PID\" 2>/dev/null || true\n"
                 + "elif [ \"$UDROID_GNOME_BACKEND\" = \"devkit\" ]; then\n"
                 + "  if command -v pipewire >/dev/null 2>&1; then\n"
                 + "    rm -f \"$XDG_RUNTIME_DIR/pipewire-0\" \"$XDG_RUNTIME_DIR/pipewire-0-manager\" 2>/dev/null || true\n"
@@ -530,7 +519,7 @@ final class UbuntuRuntime {
                 + "VNC_PORT=${UDROID_VNC_PORT:-" + VNC_PORT + "}\n"
                 + "BRIDGE_PORT=${UDROID_BRIDGE_PORT:-" + BRIDGE_PORT + "}\n"
                 + "AUDIO_PORT=${UDROID_AUDIO_PORT:-" + AUDIO_PORT + "}\n"
-                + "DE=${UDROID_DESKTOP:-" + d.defaultDesktop + "}\n"
+                + "DE=${UDROID_DESKTOP:-gnome}\n"
                 + "DIRECT=${UDROID_DIRECT_BRIDGE:-0}\n"
                 + "\n"
                 + "if command -v dbus-daemon >/dev/null 2>&1; then\n"
@@ -565,7 +554,7 @@ final class UbuntuRuntime {
                 + "fi\n"
                 + "\n"
                 + "if [ \"$DIRECT\" = \"1\" ] && [ \"$DE\" = \"gnome\" ] && [ -x /usr/local/bin/udroid-bridge ] && command -v gnome-shell >/dev/null 2>&1; then\n"
-                + "  echo \"[uDroid] Direct Zero-Copy SHM Mode: GNOME --headless + PipeWire + udroid-bridge (${W}x${H}, port=${BRIDGE_PORT})\"\n"
+                + "  echo \"[uDroid] Direct SHM Mode: GNOME --headless + PipeWire + udroid-bridge (${W}x${H}, port=${BRIDGE_PORT})\"\n"
                 + "  if [ -d /usr/share/ubuntu ]; then\n"
                 + "    export XDG_CURRENT_DESKTOP=ubuntu:GNOME\n"
                 + "    export DESKTOP_SESSION=ubuntu\n"
@@ -583,7 +572,11 @@ final class UbuntuRuntime {
                 + "  export GDK_BACKEND=wayland,x11\n"
                 + "  export QT_QPA_PLATFORM='wayland;xcb'\n"
                 + "  export UDROID_GNOME_BACKEND=headless\n"
-                + "  dbus-run-session -- /usr/local/bin/udroid-gnome-session\n"
+                + "  if [ \"$UDROID_GPU_BRIDGE\" = 1 ] && [ -x /usr/local/bin/udroid-gpu ]; then\n"
+                + "    /usr/local/bin/udroid-gpu --session\n"
+                + "  else\n"
+                + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session\n"
+                + "  fi\n"
                 + "  kill \"$SDBUS_PID\" 2>/dev/null || true\n"
                 + "  exit 0\n"
                 + "fi\n"
@@ -651,10 +644,6 @@ final class UbuntuRuntime {
                 + "    dbus-run-session -- /usr/local/bin/udroid-gnome-session &\n"
                 + "    DE_PID=$!\n"
                 + "  fi\n"
-                + "elif command -v startxfce4 >/dev/null 2>&1; then\n"
-                + "  echo '[uDroid] Launching XFCE4 Desktop Session...'\n"
-                + "  dbus-run-session -- startxfce4 &\n"
-                + "  DE_PID=$!\n"
                 + "else\n"
                 + "  echo '[uDroid] ERROR: No desktop environment binary found'\n"
                 + "  exit 1\n"
@@ -668,17 +657,28 @@ final class UbuntuRuntime {
     static boolean startDesktop(Context c, String distroId, int width, int height, int dpi) {
         synchronized (LOCK) {
             if (sessionProcess != null && sessionProcess.isAlive()) {
-                if (distroId.equals(activeDistroId)) return true;
-                stopAll();
+                return distroId.equals(activeDistroId);
             }
             if (!isInstalled(c, distroId)) return false;
+            // No current leader. Reap orphaned helpers from a previous app process.
+            if (!DesktopSession.reap(c)) return false;
+            if (sessionGpu != null) {
+                sessionGpu.stop();
+                sessionGpu = null;
+            }
 
+            // htop counts cpuN directories at launch. Prepare the topology
+            // before creating any desktop processes, never during a session.
+            int cores = Runtime.getRuntime().availableProcessors();
+            for (int i = 0; i < cores; ++i) {
+                guestDirectory(rootfsDir(c, distroId), "sys/devices/system/cpu/cpu" + i);
+            }
             NetworkBridge.start(c.getApplicationContext(), distroId);
             installSessionScript(c, distroId);
 
             boolean rewrite = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .getBoolean(PREF_REWRITE, true);
-            String desktop = preferredDesktop(c, distroId);
+            String desktop = "gnome";
             boolean useDirect = shouldUseDirectBridge(c, distroId);
             activeUsesDirectBridge = useDirect;
             File tmp = tmpDir(c, distroId);
@@ -701,6 +701,7 @@ final class UbuntuRuntime {
             cmd.add("-l");
             if (rewrite) cmd.add("-R");
             cmd.add("--shared-proc");
+            addMonitorFiles(cmd, root);
             cmd.add("-w");
             cmd.add(guestHome);
             cmd.add("-b");
@@ -720,6 +721,8 @@ final class UbuntuRuntime {
             cmd.add("-E"); cmd.add("UDROID_AUDIO_PORT=" + AUDIO_PORT);
             cmd.add("-E"); cmd.add("UDROID_DESKTOP=" + desktop);
             cmd.add("-E"); cmd.add("UDROID_DIRECT_BRIDGE=" + (useDirect ? "1" : "0"));
+            final GpuBridge gpu = useDirect ? GpuBridge.start(c, distroId) : null;
+            cmd.add("-E"); cmd.add("UDROID_GPU_BRIDGE=" + (gpu != null ? "1" : "0"));
             cmd.add(root.getPath());
             cmd.add(shell);
             cmd.add("/usr/local/bin/udroid-session");
@@ -733,11 +736,15 @@ final class UbuntuRuntime {
                 pb.redirectErrorStream(true);
                 Process p = pb.start();
                 sessionProcess = p;
+                sessionGpu = gpu;
                 activeDistroId = distroId;
                 Thread reader = new Thread(() -> {
                     try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
                         String line;
-                        while ((line = br.readLine()) != null) appendLog(line);
+                        while ((line = br.readLine()) != null) {
+                            if (gpu != null) gpu.onSessionLine(line);
+                            appendLog(line);
+                        }
                     } catch (IOException ignored) {
                     } finally {
                         appendLog("[uDroid] Session exited (" + distroId + ")");
@@ -745,8 +752,17 @@ final class UbuntuRuntime {
                 }, "udroid-session-log");
                 reader.setDaemon(true);
                 reader.start();
+                // stdout can stay open in a daemon even after the session exits.
+                Thread waiter = new Thread(() -> {
+                    try { p.waitFor(); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                    DesktopSession.exited(c.getApplicationContext(), p);
+                }, "udroid-session-wait");
+                waiter.setDaemon(true);
+                waiter.start();
                 return true;
             } catch (IOException e) {
+                if (gpu != null) gpu.stop();
                 appendLog("[uDroid] Failed to start session: " + e.getMessage());
                 return false;
             }
@@ -796,6 +812,58 @@ final class UbuntuRuntime {
         }
     }
 
+    private static boolean readable(String path) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(path)) {
+            in.read();
+            return true;
+        } catch (IOException | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean guestDirectory(File root, String path) {
+        File dir = new File(root, path);
+        try {
+            if (!dir.getCanonicalFile().equals(new File(root.getCanonicalFile(), path))) return false;
+            return dir.isDirectory() || dir.mkdirs() || dir.isDirectory();
+        } catch (IOException | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    // GNOME System Monitor and libgtop abort if Android refuses these opens.
+    // Supply an empty, read-only stream only for unavailable optional counters.
+    private static void addMonitorFiles(List<String> cmd, File root) {
+        if (new File(root, "usr/bin/gnome-system-monitor").isFile()) {
+            guestDirectory(root, "sys/dev/block");
+            for (String file : new String[]{"/proc/cgroups", "/proc/vmstat", "/proc/diskstats"}) {
+                if (!readable(file)) {
+                    // Each mount needs its own inode. Binding /dev/null read-only
+                    // also makes ordinary shell redirections fail in chroot-ng.
+                    File empty = new File(root.getParentFile(), ".empty-" + new File(file).getName());
+                    try {
+                        if (!empty.getCanonicalFile().equals(new File(root.getParentFile().getCanonicalFile(),
+                                empty.getName()))) continue;
+                        if (!empty.createNewFile() && (!empty.isFile() || empty.length() != 0)) continue;
+                        cmd.add("-b");
+                        cmd.add(empty.getPath() + ":" + file + ":ro");
+                    } catch (IOException | SecurityException e) {
+                        appendLog("[uDroid] Monitor counter unavailable " + file);
+                    }
+                }
+            }
+        }
+        // Expose only individual readable counters.
+        for (String file : new String[]{"/sys/kernel/gpu/gpu_busy", "/sys/kernel/gpu/gpu_clock",
+                "/sys/devices/system/cpu/possible", "/sys/devices/system/cpu/present",
+                "/sys/devices/system/cpu/online"}) {
+            if (!readable(file)) continue;
+            if (!guestDirectory(root, file.substring(1, file.lastIndexOf('/')))) continue;
+            cmd.add("-b");
+            cmd.add(file + ":" + file + ":ro");
+        }
+    }
+
     static int runAsSessionUser(Context c, String distroId, String command, boolean rewrite) throws IOException {
         File tmp = tmpDir(c, distroId);
         File root = rootfsDir(c, distroId);
@@ -815,6 +883,7 @@ final class UbuntuRuntime {
         cmd.add("-l");
         if (rewrite) cmd.add("-R");
         cmd.add("--shared-proc");
+        addMonitorFiles(cmd, root);
         cmd.add("-w");
         cmd.add(guestHome);
         cmd.add("-E"); cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
@@ -868,16 +937,37 @@ final class UbuntuRuntime {
         new Thread(() -> syncClipboardBlocking(c, distroId, text), "udroid-clip").start();
     }
 
+    static void toggleAnimations(Context context, String distroId) {
+        Context app = context.getApplicationContext();
+        new Thread(() -> {
+            int result = -1;
+            try {
+                result = runAsSessionUser(app, distroId,
+                        "export DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/.udroid_dbus_addr); "
+                                + "key='org.gnome.desktop.interface enable-animations'; "
+                                + "prev=$(gsettings get $key) || exit 1; "
+                                + "if [ \"$prev\" = true ]; then gsettings set $key false && exit 2; "
+                                + "else gsettings set $key true && exit 0; fi; exit 1", true);
+            } catch (IOException ignored) {}
+            String msg = result == 0 ? "GNOME 窗口动画已开启" : result == 2
+                    ? "GNOME 窗口动画已关闭" : "无法切换动画，请在 Ubuntu 设置中调整";
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                    android.widget.Toast.makeText(app, msg, android.widget.Toast.LENGTH_SHORT).show());
+        }, "udroid-animations").start();
+    }
+
     static void openTerminalAsync(Context c, String distroId) {
         if (distroId == null) return;
         new Thread(() -> {
             try {
+                GpuBridge gpu = sessionGpu;
+                String launcher = gpu != null && gpu.isReady() ? "udroid-gpu --zink " : "";
                 runAsSessionUser(c, distroId,
                         "if [ -f /tmp/.udroid_dbus_addr ]; then export DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/.udroid_dbus_addr); fi; "
                                 + "if [ -S \"$XDG_RUNTIME_DIR/wayland-0\" ]; then export WAYLAND_DISPLAY=wayland-0 GDK_BACKEND=wayland,x11; fi; "
-                                + "for t in gnome-terminal kgx xfce4-terminal xterm; do "
+                                + "for t in gnome-terminal kgx xterm; do "
                                 + "if command -v $t >/dev/null 2>&1; then "
-                                + "nohup $t >/dev/null 2>&1 & break; fi; done",
+                                + "nohup " + launcher + "$t >/dev/null 2>&1 & break; fi; done",
                         true);
             } catch (IOException e) {
                 appendLog("[uDroid] Failed to launch terminal: " + e.getMessage());
@@ -885,57 +975,20 @@ final class UbuntuRuntime {
         }, "udroid-term").start();
     }
 
-    static void stopAll() {
+    static boolean stopAll(Context app) {
         synchronized (LOCK) {
-            if (sessionProcess != null) {
-                sessionProcess.destroy();
-                try { sessionProcess.destroyForcibly(); } catch (Throwable ignored) {}
-                sessionProcess = null;
-            }
+            Process leader = sessionProcess;
+            sessionProcess = null;
             activeDistroId = null;
-            killGuestProcesses();
-        }
-    }
-
-    private static void killGuestProcesses() {
-        int myPid = android.os.Process.myPid();
-        File[] entries = new File("/proc").listFiles();
-        if (entries == null) return;
-        for (File f : entries) {
-            String name = f.getName();
-            if (name.isEmpty() || !Character.isDigit(name.charAt(0))) continue;
-            int pid;
-            try { pid = Integer.parseInt(name); } catch (NumberFormatException e) { continue; }
-            if (pid == myPid) continue;
-            try {
-                byte[] b = readSmallFile(new File(f, "cmdline"));
-                byte[] cb = readSmallFile(new File(f, "comm"));
-                String s = (b != null ? new String(b, StandardCharsets.UTF_8) : "")
-                        + " " + (cb != null ? new String(cb, StandardCharsets.UTF_8) : "");
-                if (s.contains("libchrootng.so") || s.contains("udroid-bridge")
-                        || s.contains("Xtigervnc") || s.contains("Xvnc")
-                        || s.contains("gnome-shell") || s.contains("mutter-devkit") || s.contains("weston")
-                        || s.contains("pipewire") || s.contains("wireplumber") || s.contains("gsd-")
-                        || s.contains("ibus") || s.contains("localsearch") || s.contains("xfce4")
-                        || s.contains("pulseaudio") || s.contains("dbus-daemon")
-                        || s.contains("/usr/share/code") || s.contains("chromium")) {
-                    android.os.Process.killProcess(pid);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private static byte[] readSmallFile(File f) {
-        try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
-            byte[] buf = new byte[512];
-            int n = fis.read(buf);
-            if (n <= 0) return null;
-            byte[] out = new byte[n];
-            System.arraycopy(buf, 0, out, 0, n);
-            return out;
-        } catch (IOException e) {
-            return null;
+            activeUsesDirectBridge = false;
+            GpuBridge gpu = sessionGpu;
+            sessionGpu = null;
+            if (leader != null && leader.isAlive()) leader.destroy();
+            boolean done = DesktopSession.reap(app);
+            if (gpu != null) gpu.stop();
+            if (leader != null && leader.isAlive()) leader.destroyForcibly();
+            appendLog("[uDroid] Ubuntu shutdown " + (done ? "complete" : "incomplete"));
+            return done;
         }
     }
 

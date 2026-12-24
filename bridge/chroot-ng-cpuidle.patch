@@ -1,0 +1,112 @@
+--- a/src/monitor/procfs.c
++++ b/src/monitor/procfs.c
+@@ -500,6 +500,64 @@
+     return 1;
+ }
+ 
++/* uDroid: Android can deny /proc/stat but allow the kernel's per-state
++ * residency counters. Use those only on this synthetic path. CLOCK_MONOTONIC
++ * excludes suspend, as do the counters. They are updated on idle exit, so
++ * clamp brief backwards steps of the inferred busy counter. No polling
++ * daemon, allocator or lock in this signal handler. */
++#define UDROID_MAX_CPU 32
++struct cpu_sample {
++    unsigned long busy[UDROID_MAX_CPU], idle[UDROID_MAX_CPU];
++    unsigned long sum_busy, sum_idle;
++};
++
++static int cpuidle_sample(unsigned long ncpu, struct cpu_sample *out) {
++    static unsigned long last_busy[UDROID_MAX_CPU];
++    if (!ncpu || ncpu > UDROID_MAX_CPU)
++        return 0;
++    out->sum_idle = out->sum_busy = 0;
++    for (unsigned long cpu = 0; cpu < ncpu; ++cpu) {
++        unsigned long us = 0;
++        int state;
++        for (state = 0; state < 32; ++state) {
++            char path[96], buf[32];
++            cng_snprintf(path, sizeof path,
++                         "/sys/devices/system/cpu/cpu%lu/cpuidle/state%d/time",
++                         cpu, state);
++            long fd = open_host_ro(path);
++            if (fd == -2 && state) /* ENOENT terminates the state list */
++                break;
++            if (fd < 0)
++                return 0;
++            long n = sys_read((int)fd, buf, sizeof buf - 1);
++            sys_close((int)fd);
++            if (n <= 0 || buf[0] < '0' || buf[0] > '9')
++                return 0;
++            buf[n] = 0;
++            const char *s = buf;
++            us += parse_ul(&s);
++        }
++        if (state == 32)
++            return 0;
++        struct cng_timespec now;
++        if (sys_clock_gettime(CNG_CLOCK_MONOTONIC, &now) != 0)
++            return 0;
++        unsigned long total = (unsigned long)now.tv_sec * 100 +
++                              (unsigned long)now.tv_nsec / 10000000;
++        unsigned long idle = us / 10000;
++        if (idle > total)
++            return 0;
++        unsigned long busy = total - idle;
++        unsigned long prev = __atomic_load_n(&last_busy[cpu], __ATOMIC_RELAXED);
++        if (prev > busy && prev <= total)
++            busy = prev;
++        __atomic_store_n(&last_busy[cpu], busy, __ATOMIC_RELAXED);
++        out->sum_busy += out->busy[cpu] = busy;
++        out->sum_idle += out->idle[cpu] = total - busy;
++    }
++    return 1;
++}
++
+ /* Uptime from CLOCK_BOOTTIME (counts suspend, like the real file). */
+ static void put_uptime(int fd) {
+     struct cng_timespec ts = {0, 0};
+@@ -509,8 +567,14 @@
+             ts.tv_sec = si.uptime;
+     }
+     unsigned long busy_j, idle_j = 0;
+-    if (!host_stat_idle(&idle_j))
+-        stat_estimate(stat_ncpu(), &busy_j, &idle_j);
++    if (!host_stat_idle(&idle_j)) {
++        struct cpu_sample sample;
++        unsigned long ncpu = stat_ncpu();
++        if (cpuidle_sample(ncpu, &sample))
++            idle_j = sample.sum_idle;
++        else
++            stat_estimate(ncpu, &busy_j, &idle_j);
++    }
+     cng_dprintf(fd, "%lu.%02lu %lu.%02lu\n", (unsigned long)ts.tv_sec,
+                 (unsigned long)ts.tv_nsec / 10000000, idle_j / 100,
+                 idle_j % 100);
+@@ -535,15 +599,23 @@
+ }
+ 
+ /* The guest /proc/stat where the host's is unreadable (see stat_blocked). CPU
+- * time comes from stat_estimate, all attributed to user; intr and ctxt are
++ * time comes from CPUIdle or the load fallback, attributed to user; intr and ctxt are
+  * honest zeros; btime is exact; processes/procs_running match put_loadavg. */
+ static void put_stat(int fd) {
+     unsigned long ncpu = stat_ncpu(), busy_j, idle_j;
+-    stat_estimate(ncpu, &busy_j, &idle_j);
++    struct cpu_sample sample;
++    int measured = cpuidle_sample(ncpu, &sample);
++    if (measured) {
++        busy_j = sample.sum_busy;
++        idle_j = sample.sum_idle;
++    } else {
++        stat_estimate(ncpu, &busy_j, &idle_j);
++    }
+     cng_dprintf(fd, "cpu  %lu 0 0 %lu 0 0 0 0 0 0\n", busy_j, idle_j);
+     for (unsigned long i = 0; i < ncpu; i++)
+-        cng_dprintf(fd, "cpu%lu %lu 0 0 %lu 0 0 0 0 0 0\n", i, busy_j / ncpu,
+-                    idle_j / ncpu);
++        cng_dprintf(fd, "cpu%lu %lu 0 0 %lu 0 0 0 0 0 0\n", i,
++                    measured ? sample.busy[i] : busy_j / ncpu,
++                    measured ? sample.idle[i] : idle_j / ncpu);
+     struct cng_timespec up = {0, 0}, now = {0, 0};
+     sys_clock_gettime(CNG_CLOCK_BOOTTIME, &up);
+     sys_clock_gettime(CNG_CLOCK_REALTIME, &now);

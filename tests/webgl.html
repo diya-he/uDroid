@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>uDroid · WebGL 2</title>
+<style>
+  body { margin: 6vw; background: #191526; color: #fcfcfd; font: 20px/1.6 system-ui }
+  canvas { display: block; margin-top: 22px; border-radius: 10px; max-width: 100% }
+  h2 { color: #8bedb6 } #device { max-width: 740px }
+</style>
+<h2 id="result">正在测试 WebGL 2…</h2>
+<div id="device"></div><p id="pixels"></p>
+<canvas width="480" height="110"></canvas>
+<script>
+  const gl = document.querySelector('canvas').getContext('webgl2');
+  const result = document.querySelector('#result');
+  if (gl) {
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const name = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    gl.clearColor(0.2, 0.5, 0.7, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const p = new Uint8Array(4);
+    gl.readPixels(47, 23, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, p);
+    const ok = gl.getError() === gl.NO_ERROR && p[0] === 51 && Math.abs(p[1] - 127.5) <= 0.5 &&
+      Math.abs(p[2] - 178.5) <= 0.5 && p[3] === 255;
+    const hardware = /Venus/.test(name) && /Mali-G720/.test(name);
+    result.textContent = ok && hardware ? 'WebGL 2.0 · Mali-G720 验证通过' : '未通过 Mali-G720 验证';
+    document.querySelector('#device').textContent = name;
+    document.querySelector('#pixels').textContent = 'RGBA 读回值　' + Array.from(p).join('，');
+    console.log('udroid result', ok && hardware, name, p.join(','));
+  } else {
+    result.textContent = 'WebGL 2.0 不可用';
+  }
+</script>
+</html>

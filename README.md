@@ -1,58 +1,66 @@
-# uDroid — ARM64 原生 Linux 完整桌面（Android · 免 Root · 免 AVF · 免模拟）
+# uDroid
 
-[![Arch](https://img.shields.io/badge/Arch-ARM64%20(aarch64)-E95420?style=flat-square)](https://github.com/diya-he/uDroid)
-[![Android](https://img.shields.io/badge/Android-8.0%20~%2017-3DDC84?style=flat-square)](https://github.com/diya-he/uDroid)
-[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
+English · [简体中文](README.zh-CN.md) · [Download the ARM64 APK](https://github.com/diya-he/uDroid/releases/tag/v0.4.0)
 
-受 [tiann/iDroid](https://github.com/tiann/iDroid) 启发，**uDroid** 是一款采用清爽 **Android Material Design 3（Material You）** 风格的独立 Android 应用。无需 Root、无需 AVF/pKVM、无需 `/dev/kvm`、无需 QEMU 指令模拟，在普通 Android 应用沙箱内以原生 ARM64 速度一键下载并运行多个**完整图形桌面 Linux 发行版**（Ubuntu 默认搭载完整 GNOME 桌面）。
+Run **Ubuntu 26.04 LTS** with GNOME Shell and Ubuntu Dock on an ARM64 Android device. uDroid runs the Ubuntu user space on the Android kernel without root, a virtual machine or CPU emulation. This release offers Ubuntu 26.04 only.
 
-![Ubuntu 26.04 LTS GNOME 50 running natively on Android 17 via uDroid](docs/ubuntu-26.04-gnome50.png)
+**Hardware acceleration targets the Arm Mali-G720.** The tested tablet is a Samsung SM-X926B running Android 17 with a **Mali-G720-Immortalis MC12**, Vulkan 1.3.247, Ubuntu 26.04.1 and GNOME Shell 50.1.
 
-## 核心特性
+![Ubuntu 26.04 on a Samsung tablet with Ubuntu Dock and GNOME System Monitor](docs/ubuntu-26.04-gnome50.png)
 
-- **清爽的 Material Design 3 界面**：支持 Android 12+ Material You 动态取色、浅色/深色主题自适应、平板双列响应式卡片布局。
-- **一键镜像下载多款完整桌面 Linux**：内置 **清华 TUNA / 中科大 USTC / 官方源** 切换，支持实时解析 `.tar.gz` 与 `.tar.xz` 镜像并自动完成桌面环境部署：
-  - **Ubuntu 26.04 LTS (Resolute)** — 完整 GNOME 50 桌面（最新 LTS，预装原生 ARM64 Chromium 浏览器、微软官方 VS Code、IBus 智能拼音中文输入法）
-  - **Ubuntu 24.04 LTS (Noble)** — 完整 GNOME 46 桌面（含 Ubuntu Dock、Yaru 主题、Chromium、VS Code、Nautilus、设置中心与中文输入法）
-  - **Debian 13 (Trixie)** — 完整 GNOME 桌面（含 Chromium、VS Code 与 IBus 中文输入）
-  - **Fedora 44 Workstation** — 完整 GNOME 桌面
-  - **Kali Linux (Rolling)** — 完整 XFCE4 桌面
-  - **Alpine Linux 3.25** — 完整 XFCE4 桌面（轻量极速）
-- **免 Root / 免 `ptrace` 高速用户态内核**：内置基于 [sylirre/fake-chroot-ng](https://github.com/sylirre/fake-chroot-ng) 编译的 ARM64 独立运行时 `libchrootng.so`，默认开启加载期 `svc #0` 重写加速（`-R`）+ `seccomp(SECCOMP_RET_TRAP) -> SIGSYS`。
-- **直连零拷贝共享内存 + OpenGL ES 3.0 硬件显示引擎（v0.2.0）**：
-  - 面向 GNOME Wayland 桌面内置轻量级原生 ARM64 桥接程序 `udroid-bridge`（仅 47 KB，直连 `gnome-shell --headless` 的 Mutter ScreenCast PipeWire 帧流与 RemoteDesktop 输入），彻底移除 `mutter-devkit`、`Weston`、`Xtigervnc` 与 TCP VNC 像素拷贝，桥接 CPU 占用下降 30× 以上
-  - Android 端通过 `MappedByteBuffer` 零拷贝映射共享内存帧缓冲，结合 **OpenGL ES 3.0 `glTexSubImage2D` (`GL_UNPACK_ROW_LENGTH`)** 仅上传 `SPA_META_VideoDamage` 脏矩形并在着色器零开销完成 BGRA→RGBA 通道交换
-  - 启用 `cursor-mode=2`（PipeWire `SPA_META_Cursor` 元数据光标），移动鼠标零整屏软件重绘，由手机/平板 GPU 以原生高刷（120 Hz）渲染硬件光标精灵并限制拖拽光标尺寸防止异常放大
-  - 对 XFCE4 与传统 X11 桌面自动无缝回退至 `Xtigervnc` + `RfbClient`（同样经由 OpenGL ES 3.0 渲染）
-- **Android 网络与 VPN 无缝共享**：内置 `NetworkBridge` 实时监听 Android 网络与 VPN 状态（支持 v2rayNG / Clash / WireGuard 等），自动优先同步 VPN DNS、按需开启 IPv4 优先防泄漏策略（`/etc/gai.conf`）与系统 HTTP 代理同步。
-- **完整桌面级键鼠与中文输入体验**：
-  - **外接鼠标防重叠**：桌面区域自动隐藏 Android 系统光标（`PointerIcon.TYPE_NULL`），只显示 Ubuntu 原生光标，完整拦截物理鼠标右键避免误触返回
-  - **原生中文输入法 + 软键盘双轨支持**：物理键盘直通 Linux 快捷键并内置 GNOME 原生 **IBus 智能拼音**（`Super+Space` / `Ctrl+Space` 切换中英文，Chromium 与 VS Code 已启用原生 Wayland 与 `--enable-wayland-ime`）；无键盘时支持通过 `wl-clipboard` 桥接 Android 软键盘中文输入与双向剪贴板
-  - 顶部居中极简拉出控制栏（直触/触控板切换 / 软键盘 / 粘贴 / 终端 / 分辨率 / 声音 / Esc·Tab·Ctrl·Alt·Super·Shift·方向键 / 网络与 VPN 状态）
-  - 自动隐藏 GNOME 50 右上角橙色投屏停止按钮（`udroid-fix@udroid` 扩展），彻底避免误点黑屏
-  - 内置 PulseAudio → Android 低延迟 `AudioTrack` 音频桥接（静音自动休眠）与后台前台服务保活
+## Install or upgrade
 
-## 从源码构建
+1. Install [uDroid v0.4.0](https://github.com/diya-he/uDroid/releases/tag/v0.4.0). The APK requires ARM64 Android 8.0 or later. GPU forwarding requires Android 10 or later and a compatible driver.
+2. For a new desktop, choose a download mirror and tap **一键安装 · GNOME 50**. Keep the device online while uDroid downloads Ubuntu Base, checks its SHA-256 and installs the desktop. Chromium and VS Code are optional downloads.
+3. Tap **启动桌面** to start Ubuntu. The Android controls use Chinese labels. The Ubuntu session starts with a Chinese locale and includes English language support.
 
-### 1. 构建 APK（Windows PowerShell，仅需 JDK + Android SDK，无需 Gradle）
+For an upgrade, save your work and stop Ubuntu first. Install over the existing app with a matching signing key to keep your Ubuntu files and packages. Uninstalling the Android app deletes its private storage.
+
+## Desktop controls
+
+Tap or pull down from the **top centre** of the desktop to open the control bar.
+
+| Action | Control |
+| --- | --- |
+| Make text sharper or larger | **分辨率**. On a 2960 × 1848 tablet, 1.5× gives 1972 × 1232, 1.75× gives 1690 × 1056 and 2× gives 1480 × 924. The app remembers your choice. |
+| Scroll and right-click | Slide two fingers to scroll. Tap with two fingers to right-click. Switch between direct touch and trackpad mode in the bar. |
+| See CPU, GPU and frame rate | **性能** toggles the live overlay. The System Monitor icon in Ubuntu Dock opens the per-core graphs and process list. |
+| Change window animations | **菜单 → 切换 GNOME 窗口动画**. This also works if a previous version switched animations off. |
+| Leave programs running | **菜单 → 返回主页** preserves the session. Tap **回到桌面** to resume. |
+| Stop Ubuntu | Save your work, tap **结束** on the bar or home screen, then confirm. This stops Ubuntu applications, the GPU bridge and the Android foreground service. Saved files stay on the device. |
+
+## GPU and frame rate
+
+The default **管理 → GPU 转发 → 自动检测 Mali-G720** option checks for an integrated Arm GPU with vendor ID `0x13b5` and `Mali-G720` in the reported name. uDroid verifies Vulkan and EGL readback, then checks the GNOME process and the first desktop frame. **菜单 → GPU 转发** shows `Mali-G720 · Venus + Zink` for an active hardware session. Unsupported devices and failed startup checks use Mesa llvmpipe where available. GPU settings apply on the next desktop start.
+
+GNOME Shell uses [Mesa Zink](https://docs.mesa3d.org/drivers/zink.html) and [Venus](https://docs.mesa3d.org/drivers/venus.html) to reach Android Vulkan. On Mutter 50, uDroid can read the already composited view and update changed rectangles. PipeWire, shared memory and Android OpenGL ES still move and present pixels. Full-screen effects cost more than moving a small window.
+
+At **1972 × 1232**, the Android renderer drew **66.6–69.8 desktop frames/s** across six runs dragging a Terminal window running `htop`. A maximised terminal printing 100 long lines/s averaged about **21 frames/s**. The hardware path negotiates a 120 Hz virtual display. The actual rate depends on the workload, temperature and display. Static desktops can report zero. See the [measurement method and results](docs/performance.md) and [driver notes](docs/venus.md) in Chinese.
+
+Run these commands in GNOME Terminal to inspect or test graphics.
+
+```sh
+watch -n 1 udroid-gpu --stats
+udroid-gpu --check
+```
+
+Press Ctrl+C to leave `watch`. GPU busy time covers the whole device. Unreadable counters appear as a dash. For a live session check, run [tests/desktop.sh](tests/desktop.sh) in Ubuntu. [tests/gpu-launcher.sh](tests/gpu-launcher.sh) separately simulates a failed startup.
+
+## Build
+
+The repository includes the ARM64 runtime, display bridge and GPU libraries. Use PowerShell with a JDK, Android SDK platform 36, Build Tools and Platform Tools. Set `ANDROID_HOME` if your SDK is outside `%LOCALAPPDATA%\Android\Sdk`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-apk.ps1
-```
-
-构建产物位于 `build\apk\udroid.apk`，安装到设备：
-
-```powershell
 adb install -r build\apk\udroid.apk
 ```
 
-### 2. 重新编译 ARM64 运行时与直连零拷贝桥接（Linux / WSL）
+The build creates a local debug key at `build\debug.keystore` if needed. Keep the key private and reuse it for your own updates. A new key cannot upgrade a differently signed APK.
 
-```bash
-bash scripts/build-chrootng.sh
-bash scripts/build-bridge.sh
-```
+To rebuild the native components, see [build-chrootng.sh](scripts/build-chrootng.sh), [build-bridge.sh](scripts/build-bridge.sh) and the [GPU build instructions](docs/venus.md). The display build also compiles [the Mutter 50 capture helper](bridge/udroid_capture.c).
 
-## 开源协议与致谢
+## Limitations and licence
 
-本项目采用 [GPL-3.0-or-later](LICENSE) 开源协议，第三方组件许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+This is an experimental debug build. Chromium and VS Code launch with `--no-sandbox` in the guest. Use trusted content only. Some XWayland and 3D programs may have driver or rendering issues. Ubuntu package downloads use the selected mirror. The optional Chromium package comes from the [XtraDeb PPA](https://launchpad.net/~xtradeb/+archive/ubuntu/apps).
+
+[GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

@@ -36,10 +36,12 @@ final class DesktopControls extends FrameLayout {
         boolean isTrackpadMode();
         void onPasteClipboard();
         void onPickResolution();
+        void onTogglePerformance();
         void onToggleAudio();
         boolean isAudioMuted();
         void onOpenTerminal();
         void onOpenMenu();
+        void onEndSession();
     }
 
     private final Host host;
@@ -154,12 +156,24 @@ final class DesktopControls extends FrameLayout {
             setBarOpen(false);
         }));
         bar.addView(chip("分辨率", v -> host.onPickResolution()));
+        bar.addView(chip("性能", v -> {
+            host.onTogglePerformance();
+            setBarOpen(false);
+        }));
 
         audioChip = chip("声音", v -> {
             host.onToggleAudio();
             refreshChips();
         });
         bar.addView(audioChip);
+
+        TextView end = chip("结束", v -> {
+            setBarOpen(false);
+            host.onEndSession();
+        });
+        end.setTextColor(0xFFFFC3B9);
+        end.setBackground(pill(0x55A92C24, dp(12)));
+        bar.addView(end);
 
         bar.addView(chip("Esc", v -> tapKey(X11KeyMap.XK_ESCAPE)));
         bar.addView(chip("Tab", v -> tapKey(X11KeyMap.XK_TAB)));
